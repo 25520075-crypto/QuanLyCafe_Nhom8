@@ -56,7 +56,7 @@ namespace Protocol
         public const string DiscoveryResponsePrefix = "COFFEE_FEFA_SERVER_OK|";
         private const int MaxPacketSize = 1024 * 1024; // Giới hạn 1MB
 
-        public static async Task SendPacketAsync(NetworkStream stream, PacketMessage packet)
+        public static async Task SendPacketAsync(Stream stream, PacketMessage packet)
         {
             string json = JsonConvert.SerializeObject(packet);
             byte[] payload = Encoding.UTF8.GetBytes(json);
@@ -72,7 +72,7 @@ namespace Protocol
             await stream.FlushAsync().ConfigureAwait(false);
         }
 
-        public static async Task<PacketMessage> ReceivePacketAsync(NetworkStream stream)
+        public static async Task<PacketMessage> ReceivePacketAsync(Stream stream)
         {
             byte[] header = await ReadExactBytesAsync(stream, 4).ConfigureAwait(false);
             if (header == null) return null;
@@ -88,7 +88,7 @@ namespace Protocol
             return JsonConvert.DeserializeObject<PacketMessage>(json);
         }
 
-        private static async Task<byte[]> ReadExactBytesAsync(NetworkStream stream, int count)
+        private static async Task<byte[]> ReadExactBytesAsync(Stream stream, int count)
         {
             byte[] buffer = new byte[count];
             int totalRead = 0;

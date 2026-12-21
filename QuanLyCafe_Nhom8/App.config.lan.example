@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<configuration>
+    <startup>
+        <supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.8" />
+    </startup>
+    <appSettings>
+        <!-- Chế độ LAN: để trống ServerIp để Client tự dò CafeServer qua UDP Broadcast 9001 -->
+        <add key="ServerIp" value="" />
+        <add key="ServerPort" value="9000" />
+        <add key="UseTls" value="true" />
+        <add key="TlsTargetHost" value="CafeServer-Nhom8" />
+        <add key="AllowSelfSignedCert" value="true" />
+        <add key="TlsCertThumbprint" value="" />
+    </appSettings>
+</configuration>

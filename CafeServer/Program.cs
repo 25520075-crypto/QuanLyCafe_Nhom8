@@ -1,10 +1,14 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Configuration;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,7 +24,7 @@ namespace CafeServer
     {
         public string SessionId { get; } = Guid.NewGuid().ToString("N");
         public TcpClient Client { get; set; }
-        public NetworkStream Stream { get; set; }
+        public Stream Stream { get; set; }
         public SemaphoreSlim SendLock { get; } = new SemaphoreSlim(1, 1);
         public string Username { get; set; } = "";
         public string Role { get; set; } = ""; // "Admin" hoặc "Staff"
@@ -32,6 +36,9 @@ namespace CafeServer
         private static readonly ConcurrentDictionary<string, ClientSession> _sessions = new ConcurrentDictionary<string, ClientSession>();
         private static readonly ConcurrentDictionary<int, object> _tableLocks = new ConcurrentDictionary<int, object>();
         private static readonly ConcurrentDictionary<string, (string Otp, DateTime Expiry)> _otpStore = new ConcurrentDictionary<string, (string, DateTime)>();
+
+        private static bool _tlsEnabled = false;
+        private static X509Certificate2 _serverCertificate = null;
 
         private static readonly UserDAL _userDal = new UserDAL();
         private static readonly MenuDAL _menuDal = new MenuDAL();
@@ -57,13 +64,21 @@ namespace CafeServer
                 Console.WriteLine($"[SQL ERROR] Không kết nối được SQL Server: {ex.Message}");
             }
 
+            // Khởi tạo cấu hình TLS/SSL cho kênh TCP 9000 từ biến môi trường (xem DOCS_ENV_SETUP.md)
+            if (!InitializeTlsFromEnvironment())
+            {
+                Console.WriteLine("[TLS ERROR] Khởi động bị dừng để tránh hạ cấp xuống kết nối không mã hóa.");
+                Environment.ExitCode = 1;
+                return;
+            }
+
             // Chạy UDP Discovery Responder nền
             Task.Run(() => RunUdpDiscoveryAsync());
 
             // Chạy TCP Server đa luồng
             TcpListener listener = new TcpListener(IPAddress.Any, FramingHelper.DefaultTcpPort);
             listener.Start();
-            Console.WriteLine($"[TCP] Đang lắng nghe tại cổng {FramingHelper.DefaultTcpPort}...");
+            Console.WriteLine($"[TCP] Đang lắng nghe tại cổng {FramingHelper.DefaultTcpPort} (TLS: {(_tlsEnabled ? "BẬT - TLS 1.2" : "TẮT - Plaintext")})...");
             Console.WriteLine($"[UDP] Discovery đang lắng nghe tại cổng {FramingHelper.DefaultUdpPort}...\n");
 
             while (true)
@@ -98,29 +113,115 @@ namespace CafeServer
             }
         }
 
-        private static async Task HandleClientConnectionAsync(TcpClient tcpClient)
+        private static bool InitializeTlsFromEnvironment()
         {
-            var session = new ClientSession
+            string tlsFlag = (Environment.GetEnvironmentVariable("CAFE_TLS_ENABLED")
+                              ?? ConfigurationManager.AppSettings["TlsEnabled"]
+                              ?? "").Trim();
+            string certPath = (Environment.GetEnvironmentVariable("CAFE_TLS_CERT_PATH")
+                               ?? ConfigurationManager.AppSettings["TlsCertPath"]
+                               ?? "").Trim();
+            string certPassword = Environment.GetEnvironmentVariable("CAFE_TLS_CERT_PASSWORD") ?? "";
+
+            bool explicitlyDisabled = tlsFlag.Equals("false", StringComparison.OrdinalIgnoreCase) || tlsFlag == "0";
+            bool explicitlyEnabled = tlsFlag.Equals("true", StringComparison.OrdinalIgnoreCase) || tlsFlag == "1";
+
+            if (explicitlyDisabled)
             {
-                Client = tcpClient,
-                Stream = tcpClient.GetStream()
-            };
-            _sessions[session.SessionId] = session;
-            string remoteIp = tcpClient.Client.RemoteEndPoint?.ToString() ?? "Unknown";
-            Console.WriteLine($"[+] Kết nối mới: {remoteIp} (Session: {session.SessionId.Substring(0, 6)})");
+                _tlsEnabled = false;
+                Console.WriteLine("[TLS WARN] Đang TẮT TLS theo biến môi trường CAFE_TLS_ENABLED=false (chỉ dùng debug/Wireshark).");
+                return true;
+            }
+
+            if (!explicitlyEnabled && string.IsNullOrWhiteSpace(certPath))
+            {
+                _tlsEnabled = false;
+                Console.WriteLine("[TLS WARN] Chưa cấu hình CAFE_TLS_ENABLED=true và CAFE_TLS_CERT_PATH -> Tạm chạy TCP thuần (Plaintext). Xem DOCS_ENV_SETUP.md.");
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(certPath) || !File.Exists(certPath))
+            {
+                Console.WriteLine($"[TLS ERROR] Không tìm thấy file chứng chỉ .pfx tại CAFE_TLS_CERT_PATH='{certPath}'.");
+                return false;
+            }
 
             try
             {
+                _serverCertificate = new X509Certificate2(certPath, certPassword);
+                if (!_serverCertificate.HasPrivateKey)
+                {
+                    Console.WriteLine("[TLS ERROR] Chứng chỉ .pfx không chứa private key.");
+                    return false;
+                }
+                _tlsEnabled = true;
+                Console.WriteLine($"[TLS] Nạp chứng chỉ thành công: {_serverCertificate.Subject} (Thumbprint: {_serverCertificate.Thumbprint})");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[TLS ERROR] Không thể nạp chứng chỉ .pfx: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static async Task HandleClientConnectionAsync(TcpClient tcpClient)
+        {
+            string remoteIp = tcpClient.Client.RemoteEndPoint?.ToString() ?? "Unknown";
+            Stream activeStream = null;
+            ClientSession session = null;
+
+            try
+            {
+                try
+                {
+                    tcpClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                }
+                catch { }
+
+                NetworkStream rawStream = tcpClient.GetStream();
+                if (_tlsEnabled)
+                {
+                    SslStream sslStream = new SslStream(rawStream, leaveInnerStreamOpen: false);
+                    activeStream = sslStream;
+
+                    Task authTask = sslStream.AuthenticateAsServerAsync(
+                        _serverCertificate,
+                        clientCertificateRequired: false,
+                        enabledSslProtocols: SslProtocols.Tls12,
+                        checkCertificateRevocation: false);
+                    Task completed = await Task.WhenAny(authTask, Task.Delay(5000)).ConfigureAwait(false);
+                    if (completed != authTask)
+                    {
+                        Console.WriteLine($"[TLS] Hết thời gian bắt tay TLS với {remoteIp}.");
+                        return;
+                    }
+                    await authTask.ConfigureAwait(false);
+                    Console.WriteLine($"[TLS] Bắt tay thành công với {remoteIp} ({sslStream.SslProtocol}, {sslStream.CipherAlgorithm})");
+                }
+                else
+                {
+                    activeStream = rawStream;
+                }
+
+                session = new ClientSession
+                {
+                    Client = tcpClient,
+                    Stream = activeStream
+                };
+                _sessions[session.SessionId] = session;
+                Console.WriteLine($"[+] Kết nối mới: {remoteIp} (Session: {session.SessionId.Substring(0, 6)})");
+
                 while (tcpClient.Connected)
                 {
-                    PacketMessage req = await FramingHelper.ReceivePacketAsync(session.Stream);
+                    PacketMessage req = await FramingHelper.ReceivePacketAsync(session.Stream).ConfigureAwait(false);
                     if (req == null) break;
 
-                    PacketMessage res = await ProcessRequestAsync(session, req);
+                    PacketMessage res = await ProcessRequestAsync(session, req).ConfigureAwait(false);
                     if (res != null)
                     {
                         res.RequestId = req.RequestId;
-                        await SendToSessionAsync(session, res);
+                        await SendToSessionAsync(session, res).ConfigureAwait(false);
                     }
                 }
             }
@@ -130,8 +231,12 @@ namespace CafeServer
             }
             finally
             {
-                _sessions.TryRemove(session.SessionId, out _);
-                tcpClient.Close();
+                if (session != null)
+                {
+                    _sessions.TryRemove(session.SessionId, out _);
+                }
+                try { activeStream?.Dispose(); } catch { }
+                try { tcpClient.Close(); } catch { }
                 Console.WriteLine($"[-] Đã ngắt kết nối: {remoteIp}");
             }
         }
@@ -511,11 +616,11 @@ namespace CafeServer
 
         private static async Task SendToSessionAsync(ClientSession session, PacketMessage packet)
         {
-            await session.SendLock.WaitAsync();
+            await session.SendLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (session.Client.Connected)
-                    await FramingHelper.SendPacketAsync(session.Stream, packet);
+                if (session.Stream != null && session.Client.Connected)
+                    await FramingHelper.SendPacketAsync(session.Stream, packet).ConfigureAwait(false);
             }
             finally
             {
