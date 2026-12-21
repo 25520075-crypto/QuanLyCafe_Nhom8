@@ -1,6 +1,7 @@
 using System;
+using System.Data;
+using Protocol;
 using QuanLyCafe_Nhom8.DAL;
-using QuanLyCafe_Nhom8.DTO;
 
 namespace QuanLyCafe_Nhom8.Services
 {
@@ -9,23 +10,21 @@ namespace QuanLyCafe_Nhom8.Services
         private readonly UserDAL _localDal = new UserDAL();
         public bool UseNetworkClient { get; set; } = false;
 
-        public UserDTO Login(string username, string passwordHash)
+        public UserDTO Login(string username, string password)
         {
-            if (UseNetworkClient && CafeNetworkClient.Instance != null)
-            {
-                // Sẵn sàng gửi gói tin LOGIN_REQ qua NetworkClient ở Giai đoạn 3
-            }
-            return _localDal.Login(username, passwordHash);
+            return _localDal.CheckLogin(username, password);
         }
 
         public bool CheckEmailExists(string email)
         {
-            return _localDal.CheckEmailExists(email);
+            return _localDal.CheckEmailExist(email);
         }
 
-        public bool ResetPasswordByEmail(string email, string newPasswordHash)
+        public bool ResetPasswordByEmail(string email, string newPassword)
         {
-            return _localDal.ResetPasswordByEmail(email, newPasswordHash);
+            return _localDal.UpdatePasswordByEmail(email, newPassword);
         }
+
+        public DataTable GetAllUsers() => _localDal.GetAllUsers();
     }
 }

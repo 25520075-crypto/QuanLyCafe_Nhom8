@@ -235,6 +235,11 @@ ClientBin/
 *~
 *.dbmdl
 *.dbproj.schemaview
+# Secrets & local packaging outputs
+.env
+*.env
+certs/
+dist/
 *.jfm
 *.pfx
 *.publishsettings

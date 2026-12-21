@@ -6,7 +6,10 @@ using System.Data;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,23 +25,41 @@ namespace QuanLyCafe_Nhom8.Services
         private static readonly Lazy<NetworkClient> _instance = new Lazy<NetworkClient>(() => new NetworkClient());
         public static NetworkClient Instance => _instance.Value;
 
-        private TcpClient _tcpClient;
-        private NetworkStream _stream;
+        private volatile TcpClient _tcpClient;
+        private volatile Stream _stream;
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _connectLock = new SemaphoreSlim(1, 1);
         private readonly ConcurrentDictionary<string, TaskCompletionSource<PacketMessage>> _pendingRequests =
             new ConcurrentDictionary<string, TaskCompletionSource<PacketMessage>>();
 
         private CancellationTokenSource _cts;
+        private readonly object _lifecycleLock = new object();
         private bool _isStarted = false;
+        private bool _exitHooked = false;
+        private long _lastActivityTicksUtc = DateTime.UtcNow.Ticks;
 
         // Đọc IP Azure VM từ App.config (để trống nếu muốn tự dò UDP trong LAN)
         public string ConfiguredServerIp { get; set; } =
             (ConfigurationManager.AppSettings["ServerIp"] ?? "").Trim();
 
+        public bool UseTls { get; set; } = ParseBoolSetting("UseTls", false);
+        public string ConfiguredTlsTargetHost { get; set; } =
+            (ConfigurationManager.AppSettings["TlsTargetHost"] ?? "").Trim();
+        public bool AllowSelfSignedCert { get; set; } = ParseBoolSetting("AllowSelfSignedCert", false);
+        public string ConfiguredTlsThumbprint { get; set; } =
+            NormalizeThumbprint(ConfigurationManager.AppSettings["TlsCertThumbprint"] ?? "");
+
         public string ServerHost { get; private set; } = "127.0.0.1";
         public int ServerPort { get; private set; } = FramingHelper.DefaultTcpPort;
-        public bool IsConnected => _tcpClient != null && _tcpClient.Connected && _stream != null;
+        public bool IsConnected
+        {
+            get
+            {
+                var c = _tcpClient;
+                var s = _stream;
+                return c != null && c.Connected && s != null;
+            }
+        }
 
         public event Action<MsgType, string> OnServerEventReceived;
         public event Action<bool, string> OnConnectionStateChanged;
@@ -48,13 +69,61 @@ namespace QuanLyCafe_Nhom8.Services
 
         private NetworkClient() { }
 
+        private static bool ParseBoolSetting(string key, bool defaultValue)
+        {
+            string raw = (ConfigurationManager.AppSettings[key] ?? "").Trim();
+            if (raw.Equals("true", StringComparison.OrdinalIgnoreCase) || raw == "1") return true;
+            if (raw.Equals("false", StringComparison.OrdinalIgnoreCase) || raw == "0") return false;
+            return defaultValue;
+        }
+
+        private static string NormalizeThumbprint(string raw) =>
+            (raw ?? "").Replace(":", "").Replace(" ", "").Trim().ToUpperInvariant();
+
         public void Start()
         {
-            if (_isStarted) return;
-            _isStarted = true;
-            _cts = new CancellationTokenSource();
-            Task.Run(() => MaintainConnectionLoopAsync(_cts.Token));
-            Task.Run(() => HeartbeatLoopAsync(_cts.Token));
+            lock (_lifecycleLock)
+            {
+                if (_isStarted) return;
+                _isStarted = true;
+                _cts = new CancellationTokenSource();
+                var token = _cts.Token;
+
+                if (!_exitHooked)
+                {
+                    _exitHooked = true;
+                    Application.ApplicationExit += (s, e) => Stop();
+                }
+
+                Task.Run(() => MaintainConnectionLoopAsync(token));
+                Task.Run(() => HeartbeatLoopAsync(token));
+            }
+        }
+
+        // Đóng kết nối gọn gàng (gửi TCP FIN) khi thoát ứng dụng
+        public void Stop()
+        {
+            CancellationTokenSource ctsToCancel;
+            TcpClient clientToClose;
+            Stream streamToClose;
+
+            lock (_lifecycleLock)
+            {
+                if (!_isStarted) return;
+                _isStarted = false;
+                ctsToCancel = _cts;
+                _cts = null;
+                clientToClose = _tcpClient;
+                streamToClose = _stream;
+                _tcpClient = null;
+                _stream = null;
+            }
+
+            try { ctsToCancel?.Cancel(); } catch { }
+            FailAllPendingRequests("Ứng dụng đang đóng kết nối.");
+            try { streamToClose?.Dispose(); } catch { }
+            try { clientToClose?.Close(); } catch { }
+            try { ctsToCancel?.Dispose(); } catch { }
         }
 
         // Tự dò Server qua UDP Broadcast cổng 9001 (chỉ dùng khi chạy LAN & không cấu hình IP Azure)
@@ -89,11 +158,33 @@ namespace QuanLyCafe_Nhom8.Services
             }).ConfigureAwait(false);
         }
 
+        private bool ValidateServerCertificate(
+            object sender,
+            X509Certificate certificate,
+            X509Chain chain,
+            SslPolicyErrors sslPolicyErrors)
+        {
+            if (sslPolicyErrors == SslPolicyErrors.None) return true;
+            if (!AllowSelfSignedCert || certificate == null) return false;
+
+            // Nếu đã ghim Thumbprint trong App.config -> bắt buộc khớp chính xác chứng chỉ của CafeServer
+            if (!string.IsNullOrEmpty(ConfiguredTlsThumbprint))
+            {
+                string actualThumbprint = NormalizeThumbprint(certificate.GetCertHashString());
+                return string.Equals(actualThumbprint, ConfiguredTlsThumbprint, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Chế độ demo self-signed trong LAN/Azure VM khi chưa cấu hình Thumbprint (đã bật rõ AllowSelfSignedCert=true)
+            return true;
+        }
+
         private async Task<bool> EnsureConnectedAsync()
         {
             if (IsConnected) return true;
 
             await _connectLock.WaitAsync().ConfigureAwait(false);
+            TcpClient newClient = null;
+            Stream newStream = null;
             try
             {
                 if (IsConnected) return true;
@@ -112,25 +203,80 @@ namespace QuanLyCafe_Nhom8.Services
                     ServerPort = ep.Port;
                 }
 
-                _tcpClient?.Close();
-                _tcpClient = new TcpClient();
-
-                var connectTask = _tcpClient.ConnectAsync(ServerHost, ServerPort);
-                var finished = await Task.WhenAny(connectTask, Task.Delay(4000)).ConfigureAwait(false);
-                if (finished != connectTask || !_tcpClient.Connected)
+                newClient = new TcpClient();
+                try
                 {
-                    _tcpClient.Close();
+                    newClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                }
+                catch { }
+
+                var connectTask = newClient.ConnectAsync(ServerHost, ServerPort);
+                var finished = await Task.WhenAny(connectTask, Task.Delay(4000)).ConfigureAwait(false);
+                if (finished != connectTask || !newClient.Connected)
+                {
+                    newClient.Close();
                     return false;
                 }
+                await connectTask.ConfigureAwait(false);
 
-                _stream = _tcpClient.GetStream();
-                OnConnectionStateChanged?.Invoke(true, $"Đã kết nối TCP ({ServerHost}:{ServerPort})");
+                NetworkStream rawStream = newClient.GetStream();
+                if (UseTls)
+                {
+                    string targetHost = string.IsNullOrWhiteSpace(ConfiguredTlsTargetHost) ? ServerHost : ConfiguredTlsTargetHost;
+                    SslStream sslStream = new SslStream(
+                        rawStream,
+                        leaveInnerStreamOpen: false,
+                        userCertificateValidationCallback: ValidateServerCertificate);
+                    newStream = sslStream;
 
-                _ = Task.Run(() => ReceiveLoopAsync(_cts?.Token ?? CancellationToken.None));
+                    Task authTask = sslStream.AuthenticateAsClientAsync(
+                        targetHost,
+                        clientCertificates: null,
+                        enabledSslProtocols: SslProtocols.Tls12,
+                        checkCertificateRevocation: false);
+                    Task authDone = await Task.WhenAny(authTask, Task.Delay(5000)).ConfigureAwait(false);
+                    if (authDone != authTask)
+                    {
+                        sslStream.Dispose();
+                        newClient.Close();
+                        OnConnectionStateChanged?.Invoke(false, $"Hết thời gian bắt tay TLS ({ServerHost}:{ServerPort})");
+                        return false;
+                    }
+                    await authTask.ConfigureAwait(false);
+                }
+                else
+                {
+                    newStream = rawStream;
+                }
+
+                var oldClient = _tcpClient;
+                var oldStream = _stream;
+                _tcpClient = newClient;
+                _stream = newStream;
+                Interlocked.Exchange(ref _lastActivityTicksUtc, DateTime.UtcNow.Ticks);
+
+                if (oldStream != null && !ReferenceEquals(oldStream, newStream))
+                {
+                    try { oldStream.Dispose(); } catch { }
+                }
+                if (oldClient != null && !ReferenceEquals(oldClient, newClient))
+                {
+                    try { oldClient.Close(); } catch { }
+                }
+
+                string modeLabel = UseTls ? "TLS 1.2" : "Plaintext";
+                OnConnectionStateChanged?.Invoke(true, $"Đã kết nối TCP/{modeLabel} ({ServerHost}:{ServerPort})");
+
+                var token = _cts?.Token ?? CancellationToken.None;
+                var connectedClient = newClient;
+                var connectedStream = newStream;
+                _ = Task.Run(() => ReceiveLoopAsync(connectedClient, connectedStream, token));
                 return true;
             }
             catch (Exception ex)
             {
+                try { newStream?.Dispose(); } catch { }
+                try { newClient?.Close(); } catch { }
                 OnConnectionStateChanged?.Invoke(false, $"Lỗi kết nối ({ServerHost}:{ServerPort}): {ex.Message}");
                 return false;
             }
@@ -140,15 +286,52 @@ namespace QuanLyCafe_Nhom8.Services
             }
         }
 
+        private void FailAllPendingRequests(string message)
+        {
+            foreach (var kv in _pendingRequests)
+            {
+                if (_pendingRequests.TryRemove(kv.Key, out var tcs))
+                    tcs.TrySetException(new IOException(message));
+            }
+        }
+
+        private void AbortConnectionIfCurrent(TcpClient client, Stream stream, string statusMessage)
+        {
+            bool wasCurrent = false;
+            if (stream != null && ReferenceEquals(_stream, stream))
+            {
+                wasCurrent = true;
+                _stream = null;
+                _tcpClient = null;
+            }
+
+            try { stream?.Dispose(); } catch { }
+            try { client?.Close(); } catch { }
+
+            if (wasCurrent)
+            {
+                FailAllPendingRequests("Mất kết nối tới CafeServer.");
+                OnConnectionStateChanged?.Invoke(false, statusMessage);
+            }
+        }
+
         private async Task MaintainConnectionLoopAsync(CancellationToken token)
         {
             while (!token.IsCancellationRequested)
             {
-                if (!IsConnected)
+                try
                 {
-                    await EnsureConnectedAsync().ConfigureAwait(false);
+                    if (!IsConnected)
+                    {
+                        await EnsureConnectedAsync().ConfigureAwait(false);
+                    }
+                    await Task.Delay(3000, token).ConfigureAwait(false);
                 }
-                await Task.Delay(3000, token).ConfigureAwait(false);
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch { }
             }
         }
 
@@ -156,12 +339,35 @@ namespace QuanLyCafe_Nhom8.Services
         {
             while (!token.IsCancellationRequested)
             {
-                await Task.Delay(10000, token).ConfigureAwait(false);
-                if (IsConnected)
+                try
                 {
-                    try { await SendPacketInternalAsync(new PacketMessage { Type = MsgType.PING }).ConfigureAwait(false); }
-                    catch { }
+                    await Task.Delay(10000, token).ConfigureAwait(false);
+                    var currentClient = _tcpClient;
+                    var currentStream = _stream;
+                    if (currentClient == null || currentStream == null || !currentClient.Connected) continue;
+
+                    // Nếu quá 30s không nhận bất kỳ gói nào (kể cả PONG) -> coi như mất mạng ngầm (half-open)
+                    long lastTicks = Interlocked.Read(ref _lastActivityTicksUtc);
+                    if (DateTime.UtcNow - new DateTime(lastTicks, DateTimeKind.Utc) > TimeSpan.FromSeconds(30))
+                    {
+                        AbortConnectionIfCurrent(currentClient, currentStream, "Hết thời gian Heartbeat (30s) - Đang kết nối lại...");
+                        continue;
+                    }
+
+                    try
+                    {
+                        await SendPacketInternalAsync(new PacketMessage { Type = MsgType.PING }).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        AbortConnectionIfCurrent(currentClient, currentStream, "Lỗi gửi Heartbeat PING - Đang kết nối lại...");
+                    }
                 }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch { }
             }
         }
 
@@ -170,8 +376,11 @@ namespace QuanLyCafe_Nhom8.Services
             await _writeLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (!IsConnected) throw new IOException("Chưa kết nối tới CafeServer.");
-                await FramingHelper.SendPacketAsync(_stream, packet).ConfigureAwait(false);
+                var client = _tcpClient;
+                var stream = _stream;
+                if (client == null || stream == null || !client.Connected)
+                    throw new IOException("Chưa kết nối tới CafeServer.");
+                await FramingHelper.SendPacketAsync(stream, packet).ConfigureAwait(false);
             }
             finally
             {
@@ -179,15 +388,16 @@ namespace QuanLyCafe_Nhom8.Services
             }
         }
 
-        private async Task ReceiveLoopAsync(CancellationToken token)
+        private async Task ReceiveLoopAsync(TcpClient client, Stream stream, CancellationToken token)
         {
             try
             {
-                while (!token.IsCancellationRequested && IsConnected)
+                while (!token.IsCancellationRequested && client.Connected)
                 {
-                    PacketMessage packet = await FramingHelper.ReceivePacketAsync(_stream).ConfigureAwait(false);
-                    if (packet == null) break;
+                    PacketMessage packet = await FramingHelper.ReceivePacketAsync(stream).ConfigureAwait(false);
+                    if (packet == null) break; // Server đóng kết nối gọn (TCP FIN)
 
+                    Interlocked.Exchange(ref _lastActivityTicksUtc, DateTime.UtcNow.Ticks);
                     if (packet.Type == MsgType.PONG) continue;
 
                     // Nếu là phản hồi của 1 Request đang chờ -> trả về đúng TaskCompletionSource
@@ -218,14 +428,7 @@ namespace QuanLyCafe_Nhom8.Services
             catch { }
             finally
             {
-                foreach (var kv in _pendingRequests)
-                {
-                    if (_pendingRequests.TryRemove(kv.Key, out var tcs))
-                        tcs.TrySetException(new IOException("Mất kết nối tới CafeServer."));
-                }
-                try { _tcpClient?.Close(); } catch { }
-                _stream = null;
-                OnConnectionStateChanged?.Invoke(false, "Mất kết nối TCP - Đang kết nối lại...");
+                AbortConnectionIfCurrent(client, stream, "Mất kết nối TCP - Đang kết nối lại...");
             }
         }
 

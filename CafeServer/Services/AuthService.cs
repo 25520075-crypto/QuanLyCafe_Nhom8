@@ -8,11 +8,13 @@ namespace CafeServer.Services
 {
     public static class AuthService
     {
-        // 1. NHẬP GMAIL CỦA BẠN VÀO ĐÂY:
-        private static readonly string SenderEmail = "kaytjungle@gmail.com";
+        // Đọc cấu hình Gmail SMTP từ biến môi trường (KHÔNG hardcode mật khẩu trong source code / Git)
+        // Xem hướng dẫn cấu hình tại DOCS_ENV_SETUP.md
+        private static string GetSenderEmail() =>
+            (Environment.GetEnvironmentVariable("CAFE_SMTP_EMAIL") ?? "").Trim();
 
-        // 2. NHẬP MÃ 16 KÝ TỰ VÀO ĐÂY (VÍ DỤ: "abcd efgh ijkl mnop"):
-        private static readonly string AppPassword = "ojwy azud ahht ukzb";
+        private static string GetAppPassword() =>
+            (Environment.GetEnvironmentVariable("CAFE_SMTP_APP_PASSWORD") ?? "").Replace(" ", "").Trim();
 
         public static string HashPassword(string password)
         {
@@ -39,14 +41,18 @@ namespace CafeServer.Services
             errorMsg = "";
             try
             {
-                // Đoạn chặn Demo đã bị xóa hoàn toàn ở đây!
-                // Mã bây giờ sẽ gửi thẳng tới máy chủ Google.
+                string senderEmail = GetSenderEmail();
+                string cleanAppPassword = GetAppPassword();
 
-                string cleanAppPassword = AppPassword.Replace(" ", "").Trim();
+                if (string.IsNullOrWhiteSpace(senderEmail) || string.IsNullOrWhiteSpace(cleanAppPassword))
+                {
+                    errorMsg = "Chưa cấu hình biến môi trường CAFE_SMTP_EMAIL và CAFE_SMTP_APP_PASSWORD trên máy chủ (xem DOCS_ENV_SETUP.md).";
+                    return false;
+                }
 
                 using (MailMessage mail = new MailMessage())
                 {
-                    mail.From = new MailAddress(SenderEmail, "COFFEE FEFA - NHÓM 8");
+                    mail.From = new MailAddress(senderEmail, "COFFEE FEFA - NHÓM 8");
                     mail.To.Add(toEmail.Trim());
                     mail.Subject = $"[COFFEE FEFA] Mã OTP {actionTitle}";
                     mail.IsBodyHtml = true;
@@ -68,7 +74,7 @@ namespace CafeServer.Services
                     {
                         smtp.EnableSsl = true;
                         smtp.UseDefaultCredentials = false;
-                        smtp.Credentials = new NetworkCredential(SenderEmail, cleanAppPassword);
+                        smtp.Credentials = new NetworkCredential(senderEmail, cleanAppPassword);
                         smtp.Send(mail);
                     }
                 }

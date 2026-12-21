@@ -45,7 +45,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
             Label lblTitle = new Label
             {
-                Text = "QUẦY PHA CHẾ REAL-TIME (TCP SOCKET CLIENT)",
+                Text = "QUẦY PHA CHẾ ",
                 Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 236, 179),
                 Location = new Point(20, 10),
@@ -54,7 +54,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
             lblTcpStatus = new Label
             {
-                Text = $"🟢 TCP Connected ({_netClient.ServerHost}:{_netClient.ServerPort}) - Chế độ Push Realtime (Không dùng Timer)",
+                Text = $"🟢 TCP Connected ({_netClient.ServerHost}:{_netClient.ServerPort}) ",
                 Font = new Font("Segoe UI", 9f, FontStyle.Italic),
                 ForeColor = Color.FromArgb(129, 199, 132),
                 Location = new Point(22, 38),
@@ -91,7 +91,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
             btnCompleteItem = new Button
             {
-                Text = "✔ HOÀN THÀNH & BÁO VỀ THU NGÂN QUA TCP",
+                Text = "✔ HOÀN THÀNH ",
                 Location = new Point(20, 495),
                 Size = new Size(650, 48),
                 BackColor = Color.FromArgb(39, 174, 96),

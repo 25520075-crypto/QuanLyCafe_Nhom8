@@ -1,4 +1,4 @@
-﻿
+
 
 /* =========================================
    FILE: Program.cs 
@@ -1725,10 +1725,10 @@ namespace CafeServer.Services
     public static class AuthService
     {
         // 1. NHẬP GMAIL CỦA BẠN VÀO ĐÂY:
-        private static readonly string SenderEmail = "kaytjungle@gmail.com";
+        private static string GetSenderEmail() => (Environment.GetEnvironmentVariable("CAFE_SMTP_EMAIL") ?? "").Trim(); // [REDACTED]
 
         // 2. NHẬP MÃ 16 KÝ TỰ VÀO ĐÂY (VÍ DỤ: "abcd efgh ijkl mnop"):
-        private static readonly string AppPassword = "ojwy azud ahht ukzb";
+        private static string GetAppPassword() => (Environment.GetEnvironmentVariable("CAFE_SMTP_APP_PASSWORD") ?? "").Replace(" ", "").Trim(); // [REDACTED]
 
         public static string HashPassword(string password)
         {
@@ -7605,10 +7605,10 @@ namespace QuanLyCafe_Nhom8.Services
     public static class AuthService
     {
         // 1. NHẬP GMAIL CỦA BẠN VÀO ĐÂY:
-        private static readonly string SenderEmail = "kaytjungle@gmail.com";
+        private static string GetSenderEmail() => (Environment.GetEnvironmentVariable("CAFE_SMTP_EMAIL") ?? "").Trim(); // [REDACTED]
 
         // 2. NHẬP MÃ 16 KÝ TỰ VÀO ĐÂY (VÍ DỤ: "abcd efgh ijkl mnop"):
-        private static readonly string AppPassword = "ojwy azud ahht ukzb";
+        private static string GetAppPassword() => (Environment.GetEnvironmentVariable("CAFE_SMTP_APP_PASSWORD") ?? "").Replace(" ", "").Trim(); // [REDACTED]
 
         public static string HashPassword(string password)
         {
@@ -8434,180 +8434,8 @@ namespace QuanLyCafe_Nhom8.Services
 
 
 /* =========================================
-   FILE: TcpOrderService.cs 
+   FILE: TcpOrderService.cs (ĐÃ XÓA TRONG TASK 39 - LEGACY CỔNG 8888)
 ========================================= */
-
-using System;
-using System.Collections.Generic;
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
-using System.Threading.Tasks;
-
-namespace QuanLyCafe_Nhom8.Services
-{
-    public class TcpOrderService
-    {
-        // ================= PHẦN TCP SERVER (DÀNH CHO FrmMainPOS) =================
-        private TcpListener _server;
-        private readonly List<TcpClient> _connectedClients = new List<TcpClient>();
-        private bool _isServerRunning = false;
-
-        public event Action<string> OnServerReceivedMessage;
-        public event Action<int> OnClientCountChanged;
-
-        public void StartServer(int port = 8888)
-        {
-            if (_isServerRunning) return;
-            _isServerRunning = true;
-
-            Task.Run(async () =>
-            {
-                try
-                {
-                    _server = new TcpListener(IPAddress.Any, port);
-                    _server.Start();
-
-                    while (_isServerRunning)
-                    {
-                        TcpClient client = await _server.AcceptTcpClientAsync();
-                        lock (_connectedClients)
-                        {
-                            _connectedClients.Add(client);
-                        }
-                        OnClientCountChanged?.Invoke(_connectedClients.Count);
-
-                        // Lắng nghe phản hồi từ Client (KDS báo hoàn thành món)
-                        _ = ListenToClientAsync(client);
-                    }
-                }
-                catch { }
-            });
-        }
-
-        private async Task ListenToClientAsync(TcpClient client)
-        {
-            byte[] buffer = new byte[4096];
-            try
-            {
-                NetworkStream stream = client.GetStream();
-                while (_isServerRunning && client.Connected)
-                {
-                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
-                    if (bytesRead == 0) break;
-
-                    string msg = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                    OnServerReceivedMessage?.Invoke(msg);
-                }
-            }
-            catch { }
-            finally
-            {
-                lock (_connectedClients)
-                {
-                    _connectedClients.Remove(client);
-                }
-                OnClientCountChanged?.Invoke(_connectedClients.Count);
-            }
-        }
-
-        // Server bắn gói tin sang tất cả màn hình KDS đang kết nối
-        public void BroadcastToClients(string message)
-        {
-            byte[] data = Encoding.UTF8.GetBytes(message);
-            lock (_connectedClients)
-            {
-                for (int i = _connectedClients.Count - 1; i >= 0; i--)
-                {
-                    try
-                    {
-                        if (_connectedClients[i].Connected)
-                        {
-                            NetworkStream stream = _connectedClients[i].GetStream();
-                            stream.Write(data, 0, data.Length);
-                        }
-                    }
-                    catch
-                    {
-                        _connectedClients.RemoveAt(i);
-                    }
-                }
-            }
-        }
-
-        public void StopServer()
-        {
-            _isServerRunning = false;
-            try { _server?.Stop(); } catch { }
-        }
-
-        // ================= PHẦN TCP CLIENT (DÀNH CHO FrmKDS) =================
-        private TcpClient _client;
-        private NetworkStream _clientStream;
-
-        public event Action<string> OnClientReceivedMessage;
-        public event Action<bool> OnConnectionStatusChanged;
-
-        public bool IsClientConnected => _client != null && _client.Connected;
-
-        public async Task<bool> ConnectToServerAsync(string ip = "127.0.0.1", int port = 8888)
-        {
-            try
-            {
-                if (IsClientConnected) return true;
-
-                _client = new TcpClient();
-                await _client.ConnectAsync(ip, port);
-                _clientStream = _client.GetStream();
-                OnConnectionStatusChanged?.Invoke(true);
-
-                // Bắt đầu lắng nghe gói tin từ Server (Thu ngân gửi món mới)
-                _ = Task.Run(async () =>
-                {
-                    byte[] buffer = new byte[4096];
-                    try
-                    {
-                        while (_client != null && _client.Connected)
-                        {
-                            int bytesRead = await _clientStream.ReadAsync(buffer, 0, buffer.Length);
-                            if (bytesRead == 0) break;
-
-                            string msg = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                            OnClientReceivedMessage?.Invoke(msg);
-                        }
-                    }
-                    catch { }
-                    finally
-                    {
-                        OnConnectionStatusChanged?.Invoke(false);
-                    }
-                });
-
-                return true;
-            }
-            catch
-            {
-                OnConnectionStatusChanged?.Invoke(false);
-                return false;
-            }
-        }
-
-        // Client (KDS) bắn gói tin ngược về Server (Thu ngân)
-        public void SendToServer(string message)
-        {
-            try
-            {
-                if (IsClientConnected && _clientStream != null)
-                {
-                    byte[] data = Encoding.UTF8.GetBytes(message);
-                    _clientStream.Write(data, 0, data.Length);
-                }
-            }
-            catch { }
-        }
-    }
-}
-
 
 /* =========================================
    FILE: TelegramBotService.cs 
@@ -8627,8 +8455,8 @@ namespace QuanLyCafe_Nhom8.Services
     public class TelegramBotService
     {
         // ThÃ´ng tin cáº¥u hÃ¬nh Bot Token vÃ  Chat ID cá»§a nhÃ³m
-        private readonly string botToken = "9079144131:AAH0X7MrQPP1xsoRV1KbW2L8Hmk7q0Eg7x4";
-        private readonly string chatId = "5939667192";
+        private readonly string botToken = "<REDACTED_REMOVED_TELEGRAM_BOT>";
+        private readonly string chatId = "<REDACTED_REMOVED_TELEGRAM_CHAT>";
 
         // Biáº¿n tÄ©nh Ä‘áº£m báº£o luá»“ng láº¯ng nghe tin nháº¯n 2 chiá»u chá»‰ khá»Ÿi cháº¡y 1 láº§n duy nháº¥t
         private static bool _isPollingStarted = false;
