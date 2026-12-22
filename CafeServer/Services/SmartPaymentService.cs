@@ -6,6 +6,7 @@ using System.IO;
 using System.Media;
 using System.Net;
 using System.Text;
+using QRCoder;
 
 namespace CafeServer.Services
 {
@@ -28,6 +29,15 @@ namespace CafeServer.Services
             }
         }
 
+        private static Bitmap GenerateRealQrBitmap(string emvPayload)
+        {
+            using (QRCodeGenerator qrGenerator = new QRCodeGenerator())
+            using (QRCodeData qrCodeData = qrGenerator.CreateQrCode(emvPayload, QRCodeGenerator.ECCLevel.M))
+            using (QRCode qrCode = new QRCode(qrCodeData))
+            {
+                return qrCode.GetGraphic(10);
+            }
+        }
         // Hàm tạo và tải ảnh VietQR động (trả về đường dẫn file ảnh hợp lệ trên ổ cứng)
         public static string BuildVietQrUrl(decimal amount, string tableName)
         {
@@ -195,6 +205,8 @@ namespace CafeServer.Services
         private static Bitmap DrawVietcombankCard(Image qrImage, long amount)
         {
             Bitmap bmp = new Bitmap(360, 460);
+            bool isOfflineQr = (qrImage == null);
+
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -218,14 +230,22 @@ namespace CafeServer.Services
                 }
                 else
                 {
-                    // Vẽ ma trận QR mô phỏng khi mất mạng hoàn toàn để khung không bị trống
-                    DrawOfflineQrMatrix(g, new Rectangle(65, 78, 230, 230));
+                    // Mất mạng -> Tự sinh mã VietQR Napas247 thật bằng QRCoder (quét được 100%)
+                    string emvPayload = BuildOfflineVietQrPayload(amount, "Thanh toan Coffee Fefa");
+                    using (Bitmap realQr = GenerateRealOfflineQrBitmap(emvPayload))
+                    {
+                        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                        g.PixelOffsetMode = PixelOffsetMode.Half;
+                        g.DrawImage(realQr, new Rectangle(55, 68, 250, 250));
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    }
                 }
 
                 using (Font fSub = new Font("Segoe UI", 9.5f, FontStyle.Bold))
                 using (SolidBrush brRed = new SolidBrush(Color.FromArgb(192, 57, 43)))
                 {
-                    g.DrawString("VIETQR - NAPAS 247", fSub, brRed, new RectangleF(0, 328, 360, 22), sf);
+                    string subText = isOfflineQr ? "VIETQR - NAPAS 247 (OFFLINE)" : "VIETQR - NAPAS 247";
+                    g.DrawString(subText, fSub, brRed, new RectangleF(0, 328, 360, 22), sf);
                 }
 
                 using (Font fName = new Font("Segoe UI", 11, FontStyle.Bold))
@@ -243,40 +263,57 @@ namespace CafeServer.Services
             return bmp;
         }
 
-        private static void DrawOfflineQrMatrix(Graphics g, Rectangle bounds)
+        private static Bitmap GenerateRealOfflineQrBitmap(string emvPayload)
         {
-            int gridSize = 21;
-            int cellSize = bounds.Width / gridSize;
-            Random rnd = new Random(994288652); // Seed cố định theo STK để hình QR luôn đồng nhất
-
-            using (SolidBrush black = new SolidBrush(Color.Black))
-            using (Pen borderPen = new Pen(Color.FromArgb(0, 107, 63), 2))
+            using (QRCodeGenerator qrGenerator = new QRCodeGenerator())
+            using (QRCodeData qrCodeData = qrGenerator.CreateQrCode(emvPayload, QRCodeGenerator.ECCLevel.M))
+            using (QRCode qrCode = new QRCode(qrCodeData))
             {
-                g.DrawRectangle(borderPen, bounds.X - 6, bounds.Y - 6, bounds.Width + 12, bounds.Height + 12);
-
-                for (int r = 0; r < gridSize; r++)
-                {
-                    for (int c = 0; c < gridSize; c++)
-                    {
-                        bool isFinder = (r < 7 && c < 7) || (r < 7 && c >= gridSize - 7) || (r >= gridSize - 7 && c < 7);
-                        if (isFinder)
-                        {
-                            int lr = r >= gridSize - 7 ? r - (gridSize - 7) : r;
-                            int lc = c >= gridSize - 7 ? c - (gridSize - 7) : c;
-                            if (lr == 0 || lr == 6 || lc == 0 || lc == 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4))
-                            {
-                                g.FillRectangle(black, bounds.X + c * cellSize, bounds.Y + r * cellSize, cellSize, cellSize);
-                            }
-                        }
-                        else if (rnd.Next(100) < 48)
-                        {
-                            g.FillRectangle(black, bounds.X + c * cellSize, bounds.Y + r * cellSize, cellSize, cellSize);
-                        }
-                    }
-                }
+                return qrCode.GetGraphic(10);
             }
         }
 
+        private static string BuildOfflineVietQrPayload(long amount, string note)
+        {
+            string bankBin = "970436"; // Vietcombank
+            string accNo = AccountNo.Trim();
+
+            string accField = $"0006{bankBin}01{accNo.Length:D2}{accNo}";
+            string serviceField = $"0010A00000072701{accField.Length:D2}{accField}0208QRIBFTTA";
+            string merchantTag38 = $"38{serviceField.Length:D2}{serviceField}";
+
+            string pointOfInitiation = amount > 0 ? "12" : "11";
+            string amountStr = amount.ToString();
+            string amountTag54 = amount > 0 ? $"54{amountStr.Length:D2}{amountStr}" : "";
+
+            string addDataTag62 = "";
+            if (!string.IsNullOrWhiteSpace(note))
+            {
+                string subTag08 = $"08{note.Length:D2}{note}";
+                addDataTag62 = $"62{subTag08.Length:D2}{subTag08}";
+            }
+
+            string raw = $"0002010102{pointOfInitiation}{merchantTag38}5303704{amountTag54}5802VN{addDataTag62}6304";
+            return raw + CalcOfflineCrc16(raw);
+        }
+
+        private static string CalcOfflineCrc16(string input)
+        {
+            ushort crc = 0xFFFF;
+            byte[] bytes = System.Text.Encoding.ASCII.GetBytes(input);
+            foreach (byte b in bytes)
+            {
+                crc ^= (ushort)(b << 8);
+                for (int i = 0; i < 8; i++)
+                {
+                    if ((crc & 0x8000) != 0)
+                        crc = (ushort)((crc << 1) ^ 0x1021);
+                    else
+                        crc <<= 1;
+                }
+            }
+            return crc.ToString("X4");
+        }
         public static void PlaySuccessSound()
         {
             SystemSounds.Asterisk.Play();

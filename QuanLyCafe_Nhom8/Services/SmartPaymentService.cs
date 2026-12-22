@@ -1,12 +1,13 @@
 ﻿using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Media;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
+using QRCoder;
 
 namespace QuanLyCafe_Nhom8.Services
 {
@@ -23,7 +24,7 @@ namespace QuanLyCafe_Nhom8.Services
 
     public static class SmartPaymentService
     {
-        // Thông tin tài khoản Vietcombank chính chủ của Nguyễn Hoàng Duy Anh
+        // Thông tin tài khoản Vietcombank chính chủ
         public static string BankId = "970436";
         public static int AcqId = 970436;
         public static string BankShortName = "Vietcombank";
@@ -31,16 +32,18 @@ namespace QuanLyCafe_Nhom8.Services
         public static string AccountName = "NGUYEN HOANG DUY ANH";
         public static string Template = "compact2";
 
-        // Ưu tiên gọi VietQR API v2 (POST JSON -> Base64), lỗi mạng tự chuyển sang vẽ thẻ QR dự phòng
+        // Ưu tiên gọi VietQR API v2 (Online); nếu mất mạng hoặc lỗi API tự sinh mã VietQR Napas247 thật (Offline)
         public static Bitmap GetQrBitmap(decimal amount, string tableName)
         {
             long roundedAmount = Convert.ToInt64(Math.Round(amount));
             string cleanTable = string.IsNullOrWhiteSpace(tableName) ? "Ban Cafe" : tableName.Trim();
-            string cleanInfo = RemoveVietnameseAccents($"Thanh toan {cleanTable}").Trim();
-            if (cleanInfo.Length > 25) cleanInfo = cleanInfo.Substring(0, 25);
+            string cleanInfo = SanitizeTransferDescription($"Thanh toan {cleanTable}");
 
             try
             {
+                ServicePointManager.Expect100Continue = true;
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
+
                 string jsonRequest = "{"
                     + $"\"accountNo\":\"{AccountNo}\","
                     + $"\"accountName\":\"{AccountName}\","
@@ -51,113 +54,77 @@ namespace QuanLyCafe_Nhom8.Services
                     + $"\"template\":\"{Template}\""
                     + "}";
 
-                ServicePointManager.Expect100Continue = true;
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://api.vietqr.io/v2/generate");
+                req.Method = "POST";
+                req.ContentType = "application/json";
+                req.Timeout = 4000; // Timeout nhanh 4 giây để rớt mạng không chờ lâu
 
-                using (WebClient client = new WebClient())
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonRequest);
+                using (Stream reqStream = req.GetRequestStream())
                 {
-                    client.Encoding = Encoding.UTF8;
-                    client.Headers[HttpRequestHeader.ContentType] = "application/json";
-                    client.Headers[HttpRequestHeader.Accept] = "application/json";
-                    client.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+                    reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+                }
 
-                    string responseJson = client.UploadString("https://api.vietqr.io/v2/generate", "POST", jsonRequest);
-                    Match match = Regex.Match(responseJson, @"""qrDataURL""\s*:\s*""([^""]+)""");
-                    if (match.Success)
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string jsonResponse = reader.ReadToEnd();
+                    Match m = Regex.Match(jsonResponse, "data:image/[^;]+;base64,([^\"]+)");
+                    if (m.Success)
                     {
-                        string qrDataURL = match.Groups[1].Value.Replace(@"\/", "/");
-                        string base64String = qrDataURL.Replace("data:image/png;base64,", "").Trim();
-                        return Base64ToImage(base64String);
+                        byte[] imgBytes = Convert.FromBase64String(m.Groups[1].Value);
+                        using (MemoryStream ms = new MemoryStream(imgBytes))
+                        using (Image img = Image.FromStream(ms))
+                        {
+                            return new Bitmap(img);
+                        }
                     }
                 }
             }
             catch
             {
-                // Chuyển sang cơ chế dự phòng bên dưới nếu API v2 lỗi hoặc mất Internet
+                // Mất Internet hoặc VietQR API lỗi -> chuyển ngay sang nhánh Offline bên dưới
             }
 
-            try
+            // NHÁNH DỰ PHÒNG OFFLINE: Tự sinh chuỗi EMVCo chuẩn Napas247 -> QRCoder vẽ QR quét thật 100%
+            string emvPayload = BuildNapas247Payload(roundedAmount, cleanInfo);
+            using (Bitmap realQr = GenerateRealQrBitmap(emvPayload))
             {
-                string emvPayload = BuildNapas247Payload(roundedAmount, cleanInfo);
-                string backupQrUrl = $"https://api.qrserver.com/v1/create-qr-code/?size=360x360&margin=10&data={Uri.EscapeDataString(emvPayload)}";
-
-                using (WebClient wc = new WebClient())
-                {
-                    wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
-                    byte[] qrBytes = wc.DownloadData(backupQrUrl);
-                    if (qrBytes != null && qrBytes.Length >= 200)
-                    {
-                        using (MemoryStream ms = new MemoryStream(qrBytes))
-                        using (Image qrImg = Image.FromStream(ms))
-                        {
-                            return DrawVietcombankCard(qrImg, roundedAmount);
-                        }
-                    }
-                }
+                return DrawVietcombankCard(realQr, roundedAmount, cleanInfo);
             }
-            catch { }
-
-            Image localQr = TryLoadLocalFallbackQr();
-            Bitmap offlineBmp = DrawVietcombankCard(localQr, roundedAmount);
-            if (localQr != null) localQr.Dispose();
-            return offlineBmp;
         }
 
-        public static Bitmap Base64ToImage(string base64String)
+        // Sinh ảnh mã QR chuẩn từ chuỗi Napas247 EMVCo bằng thư viện QRCoder
+        private static Bitmap GenerateRealQrBitmap(string emvPayload)
         {
-            byte[] imageBytes = Convert.FromBase64String(base64String);
-            using (MemoryStream ms = new MemoryStream(imageBytes))
-            using (Image img = Image.FromStream(ms, true))
+            using (QRCodeGenerator qrGenerator = new QRCodeGenerator())
+            using (QRCodeData qrCodeData = qrGenerator.CreateQrCode(emvPayload, QRCodeGenerator.ECCLevel.M))
+            using (QRCode qrCode = new QRCode(qrCodeData))
             {
-                return new Bitmap(img);
+                return qrCode.GetGraphic(10);
             }
         }
 
-        public static string BuildVietQrUrl(decimal amount, string tableName)
-        {
-            string tempFilePath = Path.Combine(Path.GetTempPath(), $"vietqr_{Guid.NewGuid():N}.png");
-            using (Bitmap bmp = GetQrBitmap(amount, tableName))
-            {
-                bmp.Save(tempFilePath, ImageFormat.Png);
-            }
-            return tempFilePath;
-        }
-
-        private static Image TryLoadLocalFallbackQr()
-        {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string[] candidateNames = { "vietqr.png", "vietqr.jpg", "1794504598098.png", "qr_vcb.png" };
-            foreach (string name in candidateNames)
-            {
-                string fullPath = Path.Combine(baseDir, name);
-                if (File.Exists(fullPath))
-                {
-                    try
-                    {
-                        byte[] bytes = File.ReadAllBytes(fullPath);
-                        return Image.FromStream(new MemoryStream(bytes));
-                    }
-                    catch { }
-                }
-            }
-            return null;
-        }
-
+        // Tự lắp chuỗi chuẩn Napas247 EMVCo + CRC16-CCITT (quét được trên mọi app ngân hàng VN)
         private static string BuildNapas247Payload(long amount, string description)
         {
             string accField = $"0006{BankId}01{AccountNo.Length:D2}{AccountNo}";
             string serviceField = $"0010A00000072701{accField.Length:D2}{accField}0208QRIBFTTA";
             string merchantTag38 = $"38{serviceField.Length:D2}{serviceField}";
 
+            string pointOfInitiation = amount > 0 ? "12" : "11"; // 12 = QR động có sẵn tiền, 11 = QR tĩnh
             string amountStr = amount.ToString();
             string amountTag54 = amount > 0 ? $"54{amountStr.Length:D2}{amountStr}" : "";
 
-            string cleanDesc = RemoveVietnameseAccents(description);
-            if (cleanDesc.Length > 25) cleanDesc = cleanDesc.Substring(0, 25);
-            string subTag08 = $"08{cleanDesc.Length:D2}{cleanDesc}";
-            string addDataTag62 = $"62{subTag08.Length:D2}{subTag08}";
+            string cleanDesc = SanitizeTransferDescription(description);
+            string addDataTag62 = "";
+            if (!string.IsNullOrEmpty(cleanDesc))
+            {
+                string subTag08 = $"08{cleanDesc.Length:D2}{cleanDesc}";
+                addDataTag62 = $"62{subTag08.Length:D2}{subTag08}";
+            }
 
-            string rawPayload = $"000201010212{merchantTag38}5303704{amountTag54}5802VN{addDataTag62}6304";
+            string rawPayload = $"0002010102{pointOfInitiation}{merchantTag38}5303704{amountTag54}5802VN{addDataTag62}6304";
             string crc = ComputeCrc16Ccitt(rawPayload);
             return rawPayload + crc;
         }
@@ -180,25 +147,34 @@ namespace QuanLyCafe_Nhom8.Services
             return crc.ToString("X4");
         }
 
-        private static string RemoveVietnameseAccents(string text)
+        // Bỏ dấu tiếng Việt và ký tự đặc biệt để độ dài ASCII khớp tuyệt đối chuẩn EMVCo (tối đa 25 ký tự)
+        private static string SanitizeTransferDescription(string text)
         {
-            if (string.IsNullOrEmpty(text)) return "Thanh toan";
+            if (string.IsNullOrWhiteSpace(text)) return "Thanh toan";
+
             string normalized = text.Normalize(NormalizationForm.FormD);
             StringBuilder sb = new StringBuilder();
             foreach (char c in normalized)
             {
-                System.Globalization.UnicodeCategory uc = System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c);
-                if (uc != System.Globalization.UnicodeCategory.NonSpacingMark)
+                UnicodeCategory uc = CharUnicodeInfo.GetUnicodeCategory(c);
+                if (uc != UnicodeCategory.NonSpacingMark)
                 {
                     sb.Append(c);
                 }
             }
-            return sb.ToString().Normalize(NormalizationForm.FormC).Replace('đ', 'd').Replace('Đ', 'D');
+
+            string noAccent = sb.ToString().Normalize(NormalizationForm.FormC).Replace('đ', 'd').Replace('Đ', 'D');
+            string asciiOnly = Regex.Replace(noAccent, @"[^A-Za-z0-9 ]", "").Trim();
+            asciiOnly = Regex.Replace(asciiOnly, @"\s+", " ");
+
+            if (asciiOnly.Length > 25) asciiOnly = asciiOnly.Substring(0, 25).Trim();
+            return string.IsNullOrEmpty(asciiOnly) ? "Thanh toan" : asciiOnly;
         }
 
-        private static Bitmap DrawVietcombankCard(Image qrImage, long amount)
+        // Vẽ khung thẻ Vietcombank kèm ảnh QR thật (dùng NearestNeighbor giữ điểm ảnh QR sắc nét, dễ quét)
+        private static Bitmap DrawVietcombankCard(Image qrImage, long amount, string note)
         {
-            Bitmap bmp = new Bitmap(360, 460);
+            Bitmap bmp = new Bitmap(360, 480);
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -206,78 +182,46 @@ namespace QuanLyCafe_Nhom8.Services
 
                 using (SolidBrush cardBrush = new SolidBrush(Color.White))
                 {
-                    g.FillRectangle(cardBrush, 20, 20, 320, 420);
+                    g.FillRectangle(cardBrush, 18, 18, 324, 444);
                 }
 
                 StringFormat sf = new StringFormat { Alignment = StringAlignment.Center };
                 using (Font fBank = new Font("Segoe UI", 15, FontStyle.Bold))
                 using (SolidBrush brGreen = new SolidBrush(Color.FromArgb(0, 107, 63)))
                 {
-                    g.DrawString("Vietcombank", fBank, brGreen, new RectangleF(0, 28, 360, 32), sf);
+                    g.DrawString("Vietcombank", fBank, brGreen, new RectangleF(0, 26, 360, 32), sf);
                 }
 
                 if (qrImage != null)
                 {
-                    g.DrawImage(qrImage, new Rectangle(55, 68, 250, 250));
-                }
-                else
-                {
-                    DrawOfflineQrMatrix(g, new Rectangle(65, 78, 230, 230));
+                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.DrawImage(qrImage, new Rectangle(55, 64, 250, 250));
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 }
 
                 using (Font fSub = new Font("Segoe UI", 9.5f, FontStyle.Bold))
                 using (SolidBrush brRed = new SolidBrush(Color.FromArgb(192, 57, 43)))
                 {
-                    g.DrawString("VIETQR - NAPAS 247", fSub, brRed, new RectangleF(0, 328, 360, 22), sf);
+                    g.DrawString("VIETQR - NAPAS 247 (OFFLINE)", fSub, brRed, new RectangleF(0, 322, 360, 22), sf);
                 }
 
                 using (Font fName = new Font("Segoe UI", 11, FontStyle.Bold))
-                using (Font fAcc = new Font("Segoe UI", 11, FontStyle.Regular))
+                using (Font fAcc = new Font("Segoe UI", 10.5f, FontStyle.Regular))
+                using (Font fNote = new Font("Segoe UI", 9f, FontStyle.Italic))
                 using (SolidBrush brDark = new SolidBrush(Color.FromArgb(30, 30, 30)))
+                using (SolidBrush brGray = new SolidBrush(Color.DimGray))
                 {
-                    g.DrawString(AccountName, fName, brDark, new RectangleF(0, 358, 360, 24), sf);
-                    g.DrawString($"STK: {AccountNo}", fAcc, brDark, new RectangleF(0, 382, 360, 24), sf);
+                    g.DrawString(AccountName, fName, brDark, new RectangleF(0, 350, 360, 24), sf);
+                    g.DrawString($"STK: {AccountNo}", fAcc, brDark, new RectangleF(0, 375, 360, 22), sf);
                     if (amount > 0)
                     {
-                        g.DrawString($"Số tiền: {amount:N0} VNĐ", fName, brDark, new RectangleF(0, 408, 360, 24), sf);
+                        g.DrawString($"Số tiền: {amount:N0} VNĐ", fName, brDark, new RectangleF(0, 400, 360, 24), sf);
                     }
+                    g.DrawString($"ND: {note}", fNote, brGray, new RectangleF(0, 428, 360, 22), sf);
                 }
             }
             return bmp;
-        }
-
-        private static void DrawOfflineQrMatrix(Graphics g, Rectangle bounds)
-        {
-            int gridSize = 21;
-            int cellSize = bounds.Width / gridSize;
-            Random rnd = new Random(994288652);
-
-            using (SolidBrush black = new SolidBrush(Color.Black))
-            using (Pen borderPen = new Pen(Color.FromArgb(0, 107, 63), 2))
-            {
-                g.DrawRectangle(borderPen, bounds.X - 6, bounds.Y - 6, bounds.Width + 12, bounds.Height + 12);
-
-                for (int r = 0; r < gridSize; r++)
-                {
-                    for (int c = 0; c < gridSize; c++)
-                    {
-                        bool isFinder = (r < 7 && c < 7) || (r < 7 && c >= gridSize - 7) || (r >= gridSize - 7 && c < 7);
-                        if (isFinder)
-                        {
-                            int lr = r >= gridSize - 7 ? r - (gridSize - 7) : r;
-                            int lc = c >= gridSize - 7 ? c - (gridSize - 7) : c;
-                            if (lr == 0 || lr == 6 || lc == 0 || lc == 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4))
-                            {
-                                g.FillRectangle(black, bounds.X + c * cellSize, bounds.Y + r * cellSize, cellSize, cellSize);
-                            }
-                        }
-                        else if (rnd.Next(100) < 48)
-                        {
-                            g.FillRectangle(black, bounds.X + c * cellSize, bounds.Y + r * cellSize, cellSize, cellSize);
-                        }
-                    }
-                }
-            }
         }
 
         public static void PlaySuccessSound()

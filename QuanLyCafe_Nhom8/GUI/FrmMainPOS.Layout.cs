@@ -6,6 +6,7 @@ using System.Data;
 using System.Drawing;
 using System.Drawing.Printing;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace QuanLyCafe_Nhom8.GUI
@@ -61,7 +62,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private Label lblSelectedTable;
         private Label lblTotalAmount;
         private PictureBox picVietQR;
-
+        private FrmKDS _kdsForm;
         // ==================== CÁC HÀM TIỆN ÍCH GIAO DIỆN ====================
 
         private static Panel MakeCardPanel(Point loc, Size size)
@@ -230,9 +231,19 @@ namespace QuanLyCafe_Nhom8.GUI
 
             Button btnOpenKDS = MakeButton("Màn hình Pha chế", new Point(630, 11), new Size(205, 36), Theme.HeaderBtn, (s, e) =>
             {
-                FrmKDS kdsForm = new FrmKDS();
-                kdsForm.TopMost = true;
-                kdsForm.Show();
+                if (_kdsForm != null && !_kdsForm.IsDisposed)
+                {
+                    if (_kdsForm.WindowState == FormWindowState.Minimized)
+                        _kdsForm.WindowState = FormWindowState.Normal;
+                    _kdsForm.BringToFront();
+                    _kdsForm.Activate();
+                    return;
+                }
+
+                _kdsForm = new FrmKDS();
+                _kdsForm.TopMost = true;
+                _kdsForm.FormClosed += (s2, e2) => _kdsForm = null;
+                _kdsForm.Show();
             });
 
             Button btnOpenMenu = MakeButton("Quản lý Thực đơn", new Point(855, 11), new Size(205, 36), Theme.HeaderBtn, (s, e) =>
@@ -483,9 +494,10 @@ namespace QuanLyCafe_Nhom8.GUI
 
         // ==================== CÁC HỘP THOẠI (DIALOGS & IN ẤN) ====================
 
-        private bool RequestManagerApprovalDialog(string actionTitle, out string approvedBy)
+        private async Task<ManagerVerifyResponseDTO> RequestManagerApprovalDialogAsync(string actionTitle)
         {
-            approvedBy = "";
+            var rejected = new ManagerVerifyResponseDTO { IsApproved = false, ManagerFullName = "" };
+
             using (Form authForm = new Form())
             {
                 authForm.Text = "Yêu cầu Quản lý phê duyệt";
@@ -521,23 +533,29 @@ namespace QuanLyCafe_Nhom8.GUI
                 authForm.AcceptButton = btnOk;
                 authForm.CancelButton = btnCancel;
 
-                if (authForm.ShowDialog(this) != DialogResult.OK) return false;
+                if (authForm.ShowDialog(this) != DialogResult.OK) return rejected;
 
                 try
                 {
-                    if (_netClient.VerifyManagerAccount(txtUser.Text.Trim(), txtPass.Text, out approvedBy))
+                    Cursor.Current = Cursors.WaitCursor;
+                    var result = await _netClient.VerifyManagerAccountAsync(txtUser.Text.Trim(), txtPass.Text);
+                    if (result != null && result.IsApproved)
                     {
-                        return true;
+                        return result;
                     }
                 }
                 catch (Exception ex)
                 {
                     ShowError("Lỗi xác thực tài khoản: " + ex.Message);
-                    return false;
+                    return rejected;
+                }
+                finally
+                {
+                    Cursor.Current = Cursors.Default;
                 }
 
                 ShowError("Sai thông tin đăng nhập hoặc tài khoản không có quyền Quản lý!", "Từ chối phê duyệt");
-                return false;
+                return rejected;
             }
         }
 

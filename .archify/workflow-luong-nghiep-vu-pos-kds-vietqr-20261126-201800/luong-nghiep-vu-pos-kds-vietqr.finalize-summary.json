@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "workflow",
+  "quality": "showcase",
+  "specification": {
+    "path": "D:\\DoAn_Nhom8\\QuanLyCafe_Nhom8\\.archify\\workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800\\candidate.json",
+    "sha256": "49a2ecc9b93ffc6641fe0f36dbc87f30987133dc1e0514b5f07d657d99478a56",
+    "bytes": 21427
+  },
+  "artifact": {
+    "path": "D:\\DoAn_Nhom8\\QuanLyCafe_Nhom8\\.archify\\workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800\\luong-nghiep-vu-pos-kds-vietqr.html",
+    "sha256": "b61c0672c53a6702af08917d6156eb61666f1b9476dffb8d313275a04ec88bd4",
+    "bytes": 986907
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "D:\\DoAn_Nhom8\\QuanLyCafe_Nhom8\\.archify\\workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800\\luong-nghiep-vu-pos-kds-vietqr.finalize.json",
+    "summaryReceipt": "D:\\DoAn_Nhom8\\QuanLyCafe_Nhom8\\.archify\\workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800\\luong-nghiep-vu-pos-kds-vietqr.finalize-summary.json",
+    "browserCheckReceipt": "D:\\DoAn_Nhom8\\QuanLyCafe_Nhom8\\.archify\\workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800\\luong-nghiep-vu-pos-kds-vietqr.browser-check.json"
+  },
+  "repositoryReferences": {
+    "status": "verified",
+    "revision": "f575b30e6f84d8696fe1fa3287fa289e30c85b9b",
+    "count": 41
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.3.2",
+    "availableVersion": "3.3.1",
+    "releaseNotes": null,
+    "checkedAt": "2026-11-26T13:26:05.403Z",
+    "source": "network",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 4326,
+  "browserCheck": {
+    "requested": true,
+    "ran": true
+  }
+}

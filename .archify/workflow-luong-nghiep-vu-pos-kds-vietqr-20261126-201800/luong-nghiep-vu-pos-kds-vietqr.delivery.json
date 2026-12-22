@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "0d965aff-7f82-4175-89be-2e53bc881d6d",
+  "status": "current",
+  "command": "deliver",
+  "type": "workflow",
+  "input": "D:\\DoAn_Nhom8\\QuanLyCafe_Nhom8\\.archify\\workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800\\candidate.json",
+  "output": "D:\\DoAn_Nhom8\\QuanLyCafe_Nhom8\\.archify\\workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800\\luong-nghiep-vu-pos-kds-vietqr.html",
+  "specification": {
+    "sha256": "49a2ecc9b93ffc6641fe0f36dbc87f30987133dc1e0514b5f07d657d99478a56",
+    "bytes": 21427
+  },
+  "artifact": {
+    "sha256": "b61c0672c53a6702af08917d6156eb61666f1b9476dffb8d313275a04ec88bd4",
+    "bytes": 986907
+  }
+}

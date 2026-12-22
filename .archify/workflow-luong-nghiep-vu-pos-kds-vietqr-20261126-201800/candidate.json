@@ -1,0 +1,462 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Luồng nghiệp vụ chính: Chọn bàn, Gọi món, Đồng bộ KDS qua TCP & Thanh toán VietQR",
+    "quality_profile": "showcase",
+    "output": ".archify/workflow-luong-nghiep-vu-pos-kds-vietqr-20261126-201800/luong-nghiep-vu-pos-kds-vietqr.html",
+    "repository": {
+      "url": "https://github.com/25520075-crypto/QuanLyCafe_Nhom8.git",
+      "provider": "github",
+      "revision": "f575b30e6f84d8696fe1fa3287fa289e30c85b9b"
+    },
+    "legend": {
+      "entries": {
+        "frontend": { "label": "Giao diện POS / KDS" },
+        "messagebus": { "label": "Gói tin Push TCP" },
+        "database": { "label": "CafeServer & SQL (CAFE)" },
+        "security": { "label": "Kiểm duyệt / Dự phòng" },
+        "cloud": { "label": "VietQR API v2" }
+      }
+    }
+  },
+  "lanes": [
+    { "id": "gate", "label": "Kiểm duyệt & VietQR" },
+    { "id": "pos", "label": "Thu ngân (FrmMainPOS)" },
+    { "id": "server", "label": "CafeServer (TCP 9000) & SQL Server" },
+    { "id": "kds", "label": "Quầy Pha Chế (FrmKDS)" }
+  ],
+  "phases": [
+    { "id": "order_phase", "label": "1. Chọn bàn & Gọi món", "fromCol": 0, "toCol": 1, "variant": "default" },
+    { "id": "kds_phase", "label": "2. Đồng bộ TCP & Pha chế KDS", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "pay_phase", "label": "3. VietQR & Thanh toán", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "groups": [
+    { "id": "approval_group", "label": "Kiểm soát hủy món & giảm giá", "lane": "gate", "fromCol": 1, "toCol": 2, "variant": "security" },
+    { "id": "vietqr_group", "label": "Tạo mã VietQR 3 tầng", "lane": "gate", "fromCol": 4, "toCol": 5, "variant": "dashed" },
+    { "id": "kds_work", "label": "Xử lý pha chế tại quầy bar", "lane": "kds", "fromCol": 2, "toCol": 3, "variant": "emphasis" }
+  ],
+  "mainPath": [
+    "load_master",
+    "select_table",
+    "add_item",
+    "save_draft",
+    "send_kitchen",
+    "dispatch_kds",
+    "kds_receive",
+    "kds_complete",
+    "server_kds_done",
+    "pos_sync_done",
+    "gen_qr",
+    "vietqr_api",
+    "confirm_pay",
+    "server_checkout"
+  ],
+  "semanticChecks": {
+    "allowedRoots": ["load_master"],
+    "allowedTerminals": ["audit_log", "server_checkout"],
+    "requiredPaths": [
+      { "from": "select_table", "to": "kds_receive" },
+      { "from": "kds_complete", "to": "pos_sync_done" },
+      { "from": "gen_qr", "to": "server_checkout" }
+    ]
+  },
+  "nodes": [
+    {
+      "id": "load_master",
+      "lane": "server",
+      "col": 0,
+      "type": "database",
+      "label": "Nạp bàn & Menu",
+      "sublabel": "TCP 9000 · GET_TABLES",
+      "explanation": "NetworkClient tự dò UDP cổng 9001 (hoặc đọc ServerIp trong App.config) để kết nối TCP cổng 9000 tới CafeServer. Khi FrmMainPOS mở lên, client gửi GET_ACTIVE_PRODUCTS_REQ và GET_TABLES_REQ; khi chọn bàn sẽ gửi GET_BILL_DETAILS_REQ để nạp hóa đơn đang mở (Bills.Status = 0).",
+      "sources": [
+        { "path": "CafeServer/Program.cs", "line": 307, "end_line": 312, "label": "GET_TABLES_REQ & GET_BILL_DETAILS_REQ" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 111, "end_line": 171, "label": "Truy vấn Tables, Products & BillDetails" },
+        { "path": "QuanLyCafe_Nhom8/Services/NetworkClient.cs", "line": 51, "end_line": 131, "label": "UDP 9001 discovery & kết nối TCP 9000" }
+      ]
+    },
+    {
+      "id": "select_table",
+      "lane": "pos",
+      "col": 0,
+      "type": "frontend",
+      "label": "Chọn kênh & Bàn",
+      "sublabel": "FrmMainPOS · TableClick",
+      "explanation": "Thu ngân chọn 1 trong 4 kênh (Tại quán, Mang về, Shopee & XanhSM, GrabFood) rồi click nút bàn. Form lưu _selectedTableId, _selectedTableName, xóa ảnh QR cũ và tải danh sách món hiện tại vào lưới dgvBillDetails.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 32, "end_line": 55, "label": "Khởi tạo FrmMainPOS & nạp bàn/món" },
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 249, "end_line": 299, "label": "TableButton_Click & LoadBillForSelectedTable" },
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.Layout.cs", "line": 224, "end_line": 275, "label": "4 kênh bán hàng & sơ đồ bàn" }
+      ]
+    },
+    {
+      "id": "add_item",
+      "lane": "pos",
+      "col": 1,
+      "type": "frontend",
+      "label": "Gọi & Thêm món",
+      "sublabel": "btnAddItem · POS",
+      "explanation": "Thu ngân tìm món trên txtSearchProduct, chọn món và số lượng rồi bấm '+ Thêm món'. FrmMainPOS kiểm tra đã chọn bàn (_selectedTableId != -1) và gọi NetworkClient.AddItemToTableAsync gửi gói tin ADD_ITEM_REQ.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 310, "end_line": 341, "label": "Kiểm tra bàn & gọi AddItemToTableAsync" },
+        { "path": "QuanLyCafe_Nhom8/Services/NetworkClient.cs", "line": 318, "end_line": 322, "label": "Gửi gói ADD_ITEM_REQ" }
+      ]
+    },
+    {
+      "id": "manager_gate",
+      "lane": "gate",
+      "col": 1,
+      "type": "security",
+      "label": "Duyệt Quản lý",
+      "sublabel": "VERIFY_MANAGER_REQ",
+      "tag": "Hủy gửi bếp / Giảm %",
+      "explanation": "Khi thu ngân áp dụng giảm giá > 0% hoặc hủy món có KitchenStatus đã gửi xuống bếp, FrmMainPOS mở RequestManagerApprovalDialog và gửi VERIFY_MANAGER_REQ. CafeServer xác thực tài khoản Role = Admin qua PosServiceDAL.VerifyManagerAccount trước khi cho phép thực hiện.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 373, "end_line": 434, "label": "Hủy món & giảm giá cần Quản lý duyệt" },
+        { "path": "CafeServer/Program.cs", "line": 241, "end_line": 245, "label": "Xử lý VERIFY_MANAGER_REQ" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 79, "end_line": 108, "label": "Xác thực tài khoản Admin (SHA-256)" }
+      ]
+    },
+    {
+      "id": "audit_log",
+      "lane": "gate",
+      "col": 2,
+      "type": "database",
+      "label": "Xóa & AuditLogs",
+      "sublabel": "REMOVE_ITEM · Trigger",
+      "explanation": "CafeServer khóa bàn và xóa dòng BillDetails; nếu hóa đơn hết món sẽ xóa Bill và trả Tables.Status về 'Trống'. Trigger trg_AuditBillDetailDelete tự động ghi vết vào bảng AuditLogs. Server đồng thời broadcast TABLE_STATUS_CHANGED, KDS_NEW_ORDER và chat cảnh báo.",
+      "sources": [
+        { "path": "CafeServer/Program.cs", "line": 323, "end_line": 333, "label": "REMOVE_ITEM_REQ & broadcast POS/KDS" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 283, "end_line": 351, "label": "Xóa BillDetails & cập nhật Bill/Table" },
+        { "path": "QuanLyCafe_Nhom8/Database/script.sql", "line": 81, "end_line": 90, "label": "Trigger trg_AuditBillDetailDelete" }
+      ]
+    },
+    {
+      "id": "save_draft",
+      "lane": "server",
+      "col": 1,
+      "type": "database",
+      "label": "Lưu đơn nháp",
+      "sublabel": "ADD_ITEM · Chờ xác nhận",
+      "tag": "SqlTransaction + Lock",
+      "explanation": "CafeServer dùng ExecuteWithTableLock theo TableId (timeout 500ms, trả TABLE_BUSY nếu đụng máy khác) và mở SqlTransaction: tạo Bills mới nếu chưa có, chuyển Tables.Status = 'Có khách', thêm hoặc cộng dồn BillDetails với KitchenStatus = 'Chờ xác nhận', tính lại TotalAmount và broadcast TABLE_STATUS_CHANGED.",
+      "sources": [
+        { "path": "CafeServer/Program.cs", "line": 313, "end_line": 321, "label": "Khóa theo bàn & broadcast TABLE_STATUS_CHANGED" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 174, "end_line": 268, "label": "Tạo Bills, BillDetails nháp & cập nhật Tables" },
+        { "path": "Protocol/PacketProtocol.cs", "line": 59, "end_line": 89, "label": "Đóng gói TCP 4-byte length-prefix JSON" }
+      ]
+    },
+    {
+      "id": "send_kitchen",
+      "lane": "pos",
+      "col": 2,
+      "type": "frontend",
+      "label": "Gửi pha chế",
+      "sublabel": "btnSendKitchen · TCP",
+      "explanation": "Sau khi đọc lại đơn nháp cho khách, thu ngân bấm 'GỬI PHA CHẾ'. NetworkClient gửi SEND_KITCHEN_REQ kèm TableId; nếu có món mới được đẩy đi (SentCount > 0), client phát âm báo và gửi thêm tin nhắn CHAT_MESSAGE thông báo.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 343, "end_line": 371, "label": "Kiểm tra hóa đơn & gửi pha chế" },
+        { "path": "QuanLyCafe_Nhom8/Services/NetworkClient.cs", "line": 324, "end_line": 332, "label": "SEND_KITCHEN_REQ & CHAT_MESSAGE" }
+      ]
+    },
+    {
+      "id": "dispatch_kds",
+      "lane": "server",
+      "col": 2,
+      "type": "messagebus",
+      "label": "Đẩy bếp TCP",
+      "sublabel": "Chờ pha · KDS_NEW_ORDER",
+      "explanation": "PosServiceDAL.SendTableOrderToKitchen cập nhật các dòng BillDetails từ 'Chờ xác nhận' sang 'Chờ pha chế'. Nếu SentCount > 0, CafeServer gọi BroadcastAsync đẩy gói KDS_NEW_ORDER qua TCP tới toàn bộ phiên kết nối đang mở.",
+      "sources": [
+        { "path": "CafeServer/Program.cs", "line": 335, "end_line": 344, "label": "Xử lý SEND_KITCHEN_REQ & broadcast KDS_NEW_ORDER" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 271, "end_line": 280, "label": "UPDATE KitchenStatus = Chờ pha chế" },
+        { "path": "CafeServer/Program.cs", "line": 526, "end_line": 539, "label": "BroadcastAsync tới các ClientSession" }
+      ]
+    },
+    {
+      "id": "kds_receive",
+      "lane": "kds",
+      "col": 2,
+      "type": "messagebus",
+      "label": "Nhận đơn KDS",
+      "sublabel": "GET_PENDING_KDS_REQ",
+      "explanation": "FrmKDS nhận sự kiện realtime KDS_NEW_ORDER từ NetworkClient.OnServerEventReceived, phát âm thanh thông báo và gọi LoadPendingOrders() (gửi GET_PENDING_KDS_REQ) để hiển thị danh sách các món đang ở trạng thái 'Chờ pha chế'.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmKDS.cs", "line": 130, "end_line": 168, "label": "Nhận KDS_NEW_ORDER & LoadPendingOrders" },
+        { "path": "CafeServer/Program.cs", "line": 409, "end_line": 410, "label": "Xử lý GET_PENDING_KDS_REQ" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 523, "end_line": 535, "label": "Truy vấn món Chờ pha chế theo thứ tự" }
+      ]
+    },
+    {
+      "id": "kds_complete",
+      "lane": "kds",
+      "col": 3,
+      "type": "frontend",
+      "label": "Hoàn thành món",
+      "sublabel": "btnCompleteItem · KDS",
+      "explanation": "Nhân viên pha chế hoàn tất món, chọn dòng trên dgvPending và bấm 'HOÀN THÀNH & BÁO VỀ THU NGÂN QUA TCP'. FrmKDS gọi MarkKitchenItemDoneAsync gửi KDS_COMPLETE_ITEM_REQ kèm tin nhắn chat báo hoàn thành.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmKDS.cs", "line": 170, "end_line": 194, "label": "Hoàn thành món trên KDS" },
+        { "path": "QuanLyCafe_Nhom8/Services/NetworkClient.cs", "line": 396, "end_line": 401, "label": "Gửi KDS_COMPLETE_ITEM_REQ & CHAT_MESSAGE" }
+      ]
+    },
+    {
+      "id": "server_kds_done",
+      "lane": "server",
+      "col": 3,
+      "type": "database",
+      "label": "Đổi Đã phục vụ",
+      "sublabel": "KDS_COMPLETE_ITEM",
+      "explanation": "CafeServer gọi PosServiceDAL.MarkKitchenItemDone để cập nhật BillDetails.KitchenStatus = 'Đã phục vụ', sau đó broadcast gói KDS_ITEM_DONE tới các màn hình đang kết nối.",
+      "sources": [
+        { "path": "CafeServer/Program.cs", "line": 412, "end_line": 418, "label": "Xử lý KDS_COMPLETE_ITEM_REQ & push KDS_ITEM_DONE" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 538, "end_line": 542, "label": "UPDATE KitchenStatus = Đã phục vụ" }
+      ]
+    },
+    {
+      "id": "pos_sync_done",
+      "lane": "pos",
+      "col": 3,
+      "type": "frontend",
+      "label": "Đồng bộ POS",
+      "sublabel": "KDS_ITEM_DONE · Refresh",
+      "explanation": "FrmMainPOS nhận push KDS_ITEM_DONE (hoặc TABLE_STATUS_CHANGED) qua OnTcpServerEventReceived và gọi RefreshAll() để cập nhật sơ đồ bàn cùng trạng thái 'Đã phục vụ' trên bảng hóa đơn.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 58, "end_line": 73, "label": "OnTcpServerEventReceived" },
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 102, "end_line": 106, "label": "RefreshAll bảng bàn & chi tiết hóa đơn" }
+      ]
+    },
+    {
+      "id": "gen_qr",
+      "lane": "pos",
+      "col": 4,
+      "type": "frontend",
+      "label": "Tạo mã VietQR",
+      "sublabel": "btnGenerateQR · POS",
+      "explanation": "Thu ngân bấm 'Tạo mã VietQR' (hoặc mở 'Xem & In hóa đơn' khi chưa có QR). Form kiểm tra FinalTotal > 0, chọn phương thức 'Chuyển khoản QR' và gọi LoadQrImageSafe để hiển thị ảnh QR lên picVietQR.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 493, "end_line": 508, "label": "btnGenerateQR_Click kiểm tra FinalTotal" },
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.Layout.cs", "line": 140, "end_line": 163, "label": "LoadQrImageSafe nạp ảnh vào picVietQR" }
+      ]
+    },
+    {
+      "id": "vietqr_api",
+      "lane": "gate",
+      "col": 4,
+      "type": "cloud",
+      "label": "VietQR API v2",
+      "sublabel": "api.vietqr.io/v2",
+      "explanation": "Tại commit HEAD, LoadQrImageSafe gọi trực tiếp SmartPaymentService.GetQrBitmap phía client: POST JSON tới https://api.vietqr.io/v2/generate (VCB 9942886521, số tiền FinalTotal, nội dung bàn) và giải mã qrDataURL Base64 thành Bitmap. (CafeServer cũng có sẵn handler GET_VIETQR_REQ.)",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/Services/SmartPaymentService.cs", "line": 35, "end_line": 74, "label": "POST api.vietqr.io/v2/generate -> Bitmap" },
+        { "path": "CafeServer/Program.cs", "line": 372, "end_line": 383, "label": "Handler GET_VIETQR_REQ sẵn có trên Server" }
+      ]
+    },
+    {
+      "id": "vietqr_fallback",
+      "lane": "gate",
+      "col": 5,
+      "type": "security",
+      "label": "Dự phòng QR",
+      "sublabel": "Napas247 · Offline",
+      "explanation": "Nếu VietQR API v2 lỗi hoặc mất mạng: tầng 2 tự tạo chuỗi EMVCo Napas247 kèm mã kiểm tra CRC16-CCITT và tải QR từ api.qrserver.com; tầng 3 nạp ảnh QR cục bộ hoặc vẽ ma trận QR mô phỏng trên thẻ Vietcombank.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/Services/SmartPaymentService.cs", "line": 79, "end_line": 104, "label": "Fallback qrserver & vẽ thẻ offline" },
+        { "path": "QuanLyCafe_Nhom8/Services/SmartPaymentService.cs", "line": 146, "end_line": 181, "label": "BuildNapas247Payload & CRC16-CCITT" }
+      ]
+    },
+    {
+      "id": "confirm_pay",
+      "lane": "pos",
+      "col": 5,
+      "type": "frontend",
+      "label": "Xác nhận trả",
+      "sublabel": "btnConfirmPayment",
+      "explanation": "Sau khi khách quét mã VietQR (hoặc trả tiền mặt/app), thu ngân bấm 'XÁC NHẬN THANH TOÁN', xác nhận hộp thoại Yes/No, gửi CHECKOUT_REQ kèm phần trăm giảm giá và phương thức thanh toán, sau đó xóa ảnh QR và làm mới bàn.",
+      "sources": [
+        { "path": "QuanLyCafe_Nhom8/GUI/FrmMainPOS.cs", "line": 527, "end_line": 567, "label": "Xác nhận & gửi CHECKOUT_REQ" },
+        { "path": "QuanLyCafe_Nhom8/Services/NetworkClient.cs", "line": 354, "end_line": 366, "label": "CheckoutTableAsync & thông báo chat" }
+      ]
+    },
+    {
+      "id": "server_checkout",
+      "lane": "server",
+      "col": 5,
+      "type": "database",
+      "label": "Chốt Bill & Bàn",
+      "sublabel": "CHECKOUT_REQ · Trống",
+      "explanation": "CafeServer khóa theo TableId, tính FinalAmount sau giảm giá, cập nhật Bills (Status = 1, CheckOutTime, DiscountPercent, TotalAmount, PaymentMethod), trả Tables.Status về 'Trống' và broadcast TABLE_STATUS_CHANGED tới tất cả máy POS.",
+      "sources": [
+        { "path": "CafeServer/Program.cs", "line": 385, "end_line": 406, "label": "Khóa bàn & broadcast TABLE_STATUS_CHANGED" },
+        { "path": "CafeServer/DAL/PosServiceDAL.cs", "line": 462, "end_line": 520, "label": "CheckoutTable chốt hóa đơn & giải phóng bàn" }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_load_select",
+      "from": "load_master",
+      "to": "select_table",
+      "label": "bàn, menu, bill",
+      "variant": "default",
+      "role": "main"
+    },
+    {
+      "id": "e_select_add",
+      "from": "select_table",
+      "to": "add_item",
+      "label": "chọn bàn",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_add_manager",
+      "from": "add_item",
+      "to": "manager_gate",
+      "label": "hủy món / giảm %",
+      "variant": "security",
+      "role": "branch"
+    },
+    {
+      "id": "e_manager_audit",
+      "from": "manager_gate",
+      "to": "audit_log",
+      "label": "duyệt hủy",
+      "variant": "security",
+      "role": "branch"
+    },
+    {
+      "id": "e_add_save",
+      "from": "add_item",
+      "to": "save_draft",
+      "label": "ADD_ITEM_REQ",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_save_send",
+      "from": "save_draft",
+      "to": "send_kitchen",
+      "label": "TABLE_STATUS_CHANGED",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_send_dispatch",
+      "from": "send_kitchen",
+      "to": "dispatch_kds",
+      "label": "SEND_KITCHEN_REQ",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_dispatch_kds",
+      "from": "dispatch_kds",
+      "to": "kds_receive",
+      "label": "Push KDS_NEW_ORDER",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_kds_complete",
+      "from": "kds_receive",
+      "to": "kds_complete",
+      "label": "tải chờ pha",
+      "variant": "default",
+      "role": "main"
+    },
+    {
+      "id": "e_complete_server",
+      "from": "kds_complete",
+      "to": "server_kds_done",
+      "label": "KDS_COMPLETE_ITEM_REQ",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_server_pos_done",
+      "from": "server_kds_done",
+      "to": "pos_sync_done",
+      "label": "Push KDS_ITEM_DONE",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_done_qr",
+      "from": "pos_sync_done",
+      "to": "gen_qr",
+      "label": "tính tiền",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_qr_api",
+      "from": "gen_qr",
+      "to": "vietqr_api",
+      "label": "SmartPaymentService",
+      "variant": "default",
+      "role": "main"
+    },
+    {
+      "id": "e_api_fallback",
+      "from": "vietqr_api",
+      "to": "vietqr_fallback",
+      "label": "lỗi API",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "id": "e_api_confirm",
+      "from": "vietqr_api",
+      "to": "confirm_pay",
+      "label": "hiện picVietQR",
+      "variant": "emphasis",
+      "role": "main"
+    },
+    {
+      "id": "e_fallback_confirm",
+      "from": "vietqr_fallback",
+      "to": "confirm_pay",
+      "label": "hiện QR dự phòng",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "id": "e_confirm_checkout",
+      "from": "confirm_pay",
+      "to": "server_checkout",
+      "label": "CHECKOUT_REQ",
+      "variant": "emphasis",
+      "role": "main"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Giao thức TCP Socket thực tế",
+      "items": [
+        "FrmMainPOS & FrmKDS dùng NetworkClient (đóng gói JSON 4-byte length-prefix, TCP 9000, tự dò LAN qua UDP 9001)",
+        "CafeServer dùng ExecuteWithTableLock theo TableId chống xung đột và BroadcastAsync đẩy sự kiện realtime (<1s)",
+        "TcpOrderService (cổng 8888) có trong thư mục Services nhưng không được form nào gọi trong luồng chạy chính"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Kiểm soát & Nghiệp vụ phụ trên POS",
+      "items": [
+        "Món mới thêm có trạng thái nháp 'Chờ xác nhận'; hủy món nháp không cần duyệt Quản lý",
+        "Hủy món đã gửi bếp hoặc giảm giá > 0% buộc xác thực Admin qua VERIFY_MANAGER_REQ; trigger SQL ghi AuditLogs",
+        "Chuyển bàn / Gộp bàn dùng MOVE_TABLE_REQ / MERGE_TABLE_REQ với khóa kép ExecuteWithDualTableLock tránh deadlock"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "VietQR: Commit HEAD vs Working Tree",
+      "items": [
+        "Tại commit HEAD (f575b30e), FrmMainPOS.Layout.cs gọi trực tiếp SmartPaymentService phía client (3 tầng: VietQR v2 → Napas247 qrserver → vẽ offline)",
+        "CafeServer đã cài sẵn handler GET_VIETQR_REQ; bản sửa chưa commit trên máy ưu tiên gọi Server trước rồi mới fallback về client"
+      ]
+    }
+  ]
+}
