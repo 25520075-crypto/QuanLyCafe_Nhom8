@@ -479,7 +479,61 @@ namespace QuanLyCafe_Nhom8.Services
         }
 
         // ==================== API POS & KDS (TƯƠNG THÍCH FrmMainPOS / FrmKDS) ====================
+        // ==================== API ASYNC CHUẨN (KHỬ ĐƠ UI) ====================
 
+        public async Task<List<TableDTO>> GetAllTablesAsync()
+        {
+            var res = await SendRequestAsync(MsgType.GET_TABLES_REQ).ConfigureAwait(false);
+            return DeserializeOrThrow<List<TableDTO>>(res);
+        }
+
+        public async Task<List<ProductDTO>> GetActiveProductsAsync()
+        {
+            var res = await SendRequestAsync(MsgType.GET_ACTIVE_PRODUCTS_REQ).ConfigureAwait(false);
+            return DeserializeOrThrow<List<ProductDTO>>(res);
+        }
+
+        public async Task<DataTable> GetBillDetailsByTableAsync(int tableId)
+        {
+            var res = await SendRequestAsync(MsgType.GET_BILL_DETAILS_REQ, new { TableId = tableId }).ConfigureAwait(false);
+            var items = DeserializeOrThrow<List<OrderItemDTO>>(res);
+
+            DataTable dt = new DataTable();
+            dt.Columns.Add("BillDetailId", typeof(int));
+            dt.Columns.Add("Tên món", typeof(string));
+            dt.Columns.Add("SL", typeof(int));
+            dt.Columns.Add("Đơn giá", typeof(decimal));
+            dt.Columns.Add("Thành tiền", typeof(decimal));
+            dt.Columns.Add("Trạng thái", typeof(string));
+
+            foreach (var it in items)
+                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus);
+            return dt;
+        }
+
+        public async Task<ManagerVerifyResponseDTO> VerifyManagerAccountAsync(string username, string password)
+        {
+            var res = await SendRequestAsync(MsgType.VERIFY_MANAGER_REQ, new { Username = username, Password = password }).ConfigureAwait(false);
+            return DeserializeOrThrow<ManagerVerifyResponseDTO>(res);
+        }
+
+        public async Task<DataTable> GetPendingKitchenItemsAsync()
+        {
+            var res = await SendRequestAsync(MsgType.GET_PENDING_KDS_REQ).ConfigureAwait(false);
+            var items = DeserializeOrThrow<List<KitchenItemDTO>>(res);
+
+            DataTable dt = new DataTable();
+            dt.Columns.Add("Mã", typeof(int));
+            dt.Columns.Add("Bàn / Đơn", typeof(string));
+            dt.Columns.Add("Tên món cần pha", typeof(string));
+            dt.Columns.Add("Số lượng", typeof(int));
+            dt.Columns.Add("Giờ gọi", typeof(string));
+            dt.Columns.Add("Trạng thái", typeof(string));
+
+            foreach (var it in items)
+                dt.Rows.Add(it.BillDetailId, it.TableName, it.ProductName, it.Quantity, it.OrderTime, it.KitchenStatus);
+            return dt;
+        }
         public List<TableDTO> GetAllTables()
         {
             var res = Task.Run(() => SendRequestAsync(MsgType.GET_TABLES_REQ)).GetAwaiter().GetResult();

@@ -1,20 +1,22 @@
 ﻿using System;
 using System.Data;
 using System.Drawing;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using QuanLyCafe_Nhom8.Services;
 using Protocol;
+
 namespace QuanLyCafe_Nhom8.GUI
 {
     public partial class FrmKDS : Form
     {
-        // Sử dụng NetworkClient TCP Realtime thay thế hoàn toàn cho Timer 3 giây cục bộ
         private readonly NetworkClient _netClient = NetworkClient.Instance;
         private DataGridView dgvPending;
         private Button btnCompleteItem;
         private Button btnRefresh;
         private Label lblCount;
         private Label lblTcpStatus;
+        private bool _isLoadingOrders = false;
 
         public FrmKDS()
         {
@@ -25,8 +27,8 @@ namespace QuanLyCafe_Nhom8.GUI
             _netClient.OnServerEventReceived += OnTcpEventReceived;
             _netClient.OnConnectionStateChanged += OnTcpConnectionChanged;
 
-            // Tự động đồng bộ danh sách món đang chờ ngay khi mở màn hình KDS
-            LoadPendingOrders();
+            // Tải danh sách món chờ bất đồng bộ sau khi Form đã hiển thị
+            this.Shown += async (s, e) => await LoadPendingOrdersAsync();
         }
 
         private void BuildKdsInterface()
@@ -115,10 +117,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 Cursor = Cursors.Hand
             };
             btnRefresh.FlatAppearance.BorderSize = 0;
-            btnRefresh.Click += async (s, e) =>
-            {
-                LoadPendingOrders();
-            };
+            btnRefresh.Click += async (s, e) => await LoadPendingOrdersAsync();
 
             this.Controls.Add(pnlHeader);
             this.Controls.Add(dgvPending);
@@ -133,9 +132,10 @@ namespace QuanLyCafe_Nhom8.GUI
 
             if (msgType == MsgType.KDS_NEW_ORDER || msgType == MsgType.KDS_ITEM_DONE)
             {
-                this.BeginInvoke(new Action(() =>
+                this.BeginInvoke(new Action(async () =>
                 {
-                    LoadPendingOrders();
+                    if (this.IsDisposed) return;
+                    await LoadPendingOrdersAsync();
                     if (msgType == MsgType.KDS_NEW_ORDER)
                     {
                         SmartPaymentService.PlaySuccessSound();
@@ -144,27 +144,47 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
-        // Tự động gửi GET_PENDING_KDS khi kết nối lại mạng thành công
+        // Tự động đồng bộ lại danh sách khi kết nối lại mạng thành công
         private void OnTcpConnectionChanged(bool connected, string statusText)
         {
             if (this.IsDisposed || !this.IsHandleCreated) return;
 
             this.BeginInvoke(new Action(async () =>
             {
+                if (this.IsDisposed) return;
                 lblTcpStatus.Text = connected ? $"🟢 {statusText}" : $"🟠 {statusText}";
                 lblTcpStatus.ForeColor = connected ? Color.FromArgb(129, 199, 132) : Color.FromArgb(255, 183, 77);
                 if (connected)
                 {
-                    LoadPendingOrders();
+                    await LoadPendingOrdersAsync();
                 }
             }));
         }
 
-        private void LoadPendingOrders()
+        private async Task LoadPendingOrdersAsync()
         {
-            DataTable dt = _netClient.GetPendingKitchenItems();
-            dgvPending.DataSource = dt;
-            lblCount.Text = $"Đang chờ: {dt.Rows.Count} món";
+            if (_isLoadingOrders || this.IsDisposed) return;
+            _isLoadingOrders = true;
+            try
+            {
+                DataTable dt = await _netClient.GetPendingKitchenItemsAsync();
+                if (this.IsDisposed) return;
+
+                dgvPending.DataSource = dt;
+                lblCount.Text = $"Đang chờ: {dt.Rows.Count} món";
+            }
+            catch (Exception ex)
+            {
+                if (!this.IsDisposed)
+                {
+                    lblTcpStatus.Text = $"🟠 Mất kết nối đồng bộ KDS: {ex.Message}";
+                    lblTcpStatus.ForeColor = Color.FromArgb(255, 183, 77);
+                }
+            }
+            finally
+            {
+                _isLoadingOrders = false;
+            }
         }
 
         private async void btnCompleteItem_Click(object sender, EventArgs e)
@@ -184,12 +204,16 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 await _netClient.MarkKitchenItemDoneAsync(billDetailId, tableName, productName);
                 SmartPaymentService.PlaySuccessSound();
-                LoadPendingOrders();
+                await LoadPendingOrdersAsync();
                 MessageBox.Show($"Đã hoàn thành món [{productName}] cho [{tableName}] và báo về máy Thu ngân qua TCP!", "Quầy Bar (TCP)", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Không thể hoàn thành món (kiểm tra lại kết nối Server):\n" + ex.Message, "Lỗi TCP", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
             {
-                btnCompleteItem.Enabled = true;
+                if (!btnCompleteItem.IsDisposed) btnCompleteItem.Enabled = true;
             }
         }
 

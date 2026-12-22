@@ -6,6 +6,7 @@ using System.Data;
 using System.Drawing;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace QuanLyCafe_Nhom8.GUI
@@ -15,7 +16,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private enum Channel { DineIn, TakeAway, ShopeeXanh, Grab }
         private const string StatusEmpty = "Trống";
 
-        // Sử dụng NetworkClient (TCP/UDP Length-Prefix 4 byte) thay vì gọi trực tiếp DAL hay TelegramBotService
+        // Sử dụng NetworkClient (TCP/UDP Length-Prefix 4 byte)
         private readonly NetworkClient _netClient = NetworkClient.Instance;
         private List<ProductDTO> _allProducts = new List<ProductDTO>();
         private List<TableDTO> _cachedTables = new List<TableDTO>();
@@ -26,6 +27,10 @@ namespace QuanLyCafe_Nhom8.GUI
         private Channel _currentChannel = Channel.DineIn;
         private decimal _currentRawTotal = 0;
         private int _approvedDiscountPercent = 0;
+
+        // Cờ chống spam MessageBox lỗi liên tiếp khi mất kết nối Server
+        private DateTime _lastNetErrorShownUtc = DateTime.MinValue;
+        private bool _isShowingNetError = false;
 
         private decimal FinalTotal => _currentRawTotal - (_currentRawTotal * _approvedDiscountPercent / 100m);
 
@@ -39,19 +44,29 @@ namespace QuanLyCafe_Nhom8.GUI
 
             this.Shown += async (s, e) =>
             {
-                await System.Threading.Tasks.Task.Run(() =>
-                {
-                    var products = _netClient.GetActiveProducts();
-                    var tables = _netClient.GetAllTables();
-                    this.BeginInvoke(new Action(() =>
-                    {
-                        _allProducts = products;
-                        BindProductList(_allProducts);
-                        _cachedTables = tables;
-                        SwitchChannelTab(Channel.DineIn, reloadFromDb: false);
-                    }));
-                });
+                await LoadInitialDataAsync();
             };
+        }
+
+        private async Task LoadInitialDataAsync()
+        {
+            try
+            {
+                Task<List<ProductDTO>> productsTask = _netClient.GetActiveProductsAsync();
+                Task<List<TableDTO>> tablesTask = _netClient.GetAllTablesAsync();
+                await Task.WhenAll(productsTask, tablesTask);
+
+                if (this.IsDisposed) return;
+
+                _allProducts = productsTask.Result;
+                BindProductList(_allProducts);
+                _cachedTables = tablesTask.Result;
+                await SwitchChannelTabAsync(Channel.DineIn, reloadFromDb: false);
+            }
+            catch (Exception ex)
+            {
+                ShowNetworkErrorThrottled("Không thể tải dữ liệu ban đầu từ CafeServer: " + ex.Message);
+            }
         }
 
         // Lắng nghe sự kiện Realtime từ TCP Server đẩy về (< 1 giây)
@@ -59,15 +74,17 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             if (this.IsDisposed || !this.IsHandleCreated) return;
 
-            this.BeginInvoke(new Action(() =>
+            this.BeginInvoke(new Action(async () =>
             {
+                if (this.IsDisposed) return;
+
                 if (msgType == MsgType.TABLE_STATUS_CHANGED || msgType == MsgType.KDS_ITEM_DONE)
                 {
-                    RefreshAll(reloadTablesFromDb: true);
+                    await RefreshAllAsync(reloadTablesFromDb: true);
                 }
                 else if (msgType == MsgType.MENU_UPDATED)
                 {
-                    LoadAllProducts();
+                    await LoadAllProductsAsync();
                 }
             }));
         }
@@ -89,6 +106,23 @@ namespace QuanLyCafe_Nhom8.GUI
         private static void ShowError(string msg, string title = "Lỗi") =>
             MessageBox.Show(msg, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
 
+        private void ShowNetworkErrorThrottled(string msg)
+        {
+            if (this.IsDisposed || _isShowingNetError) return;
+            if ((DateTime.UtcNow - _lastNetErrorShownUtc).TotalSeconds < 5) return;
+
+            _isShowingNetError = true;
+            _lastNetErrorShownUtc = DateTime.UtcNow;
+            try
+            {
+                ShowError(msg, "Lỗi kết nối mạng");
+            }
+            finally
+            {
+                _isShowingNetError = false;
+            }
+        }
+
         private bool EnsureHasBill(string warningMessage)
         {
             if (_selectedTableId == -1 || _currentRawTotal <= 0)
@@ -99,10 +133,10 @@ namespace QuanLyCafe_Nhom8.GUI
             return true;
         }
 
-        private void RefreshAll(bool reloadTablesFromDb = true)
+        private async Task RefreshAllAsync(bool reloadTablesFromDb = true)
         {
-            LoadTablesToBoard(reloadTablesFromDb);
-            LoadBillForSelectedTable();
+            await LoadTablesToBoardAsync(reloadTablesFromDb);
+            await LoadBillForSelectedTableAsync();
         }
 
         private static Channel GetChannel(string tableName)
@@ -150,7 +184,13 @@ namespace QuanLyCafe_Nhom8.GUI
 
         // ==================== XỬ LÝ SƠ ĐỒ BÀN & THỰC ĐƠN ====================
 
+        // Giữ chữ ký void để nút Tab bên FrmMainPOS.Layout.cs không cần sửa
         private void SwitchChannelTab(Channel channel, bool reloadFromDb = false)
+        {
+            _ = SwitchChannelTabAsync(channel, reloadFromDb);
+        }
+
+        private async Task SwitchChannelTabAsync(Channel channel, bool reloadFromDb = false)
         {
             _currentChannel = channel;
             HighlightTabs(_mainTabButtons, channel);
@@ -162,17 +202,19 @@ namespace QuanLyCafe_Nhom8.GUI
                 else cboPaymentMethod.SelectedIndex = 0;
             }
 
-            LoadTablesToBoard(reloadFromDb);
+            await LoadTablesToBoardAsync(reloadFromDb);
         }
 
-        private void LoadTablesToBoard(bool reloadFromDb = false)
+        private async Task LoadTablesToBoardAsync(bool reloadFromDb = false)
         {
             try
             {
                 if (reloadFromDb || _cachedTables.Count == 0)
                 {
-                    _cachedTables = _netClient.GetAllTables();
+                    _cachedTables = await _netClient.GetAllTablesAsync();
                 }
+
+                if (this.IsDisposed) return;
 
                 ClearAndDispose(flpTables);
                 flpTables.SuspendLayout();
@@ -206,20 +248,29 @@ namespace QuanLyCafe_Nhom8.GUI
             }
             catch (Exception ex)
             {
-                ShowError("Lỗi tải sơ đồ bàn: " + ex.Message);
+                ShowNetworkErrorThrottled("Lỗi tải sơ đồ bàn: " + ex.Message);
             }
         }
 
+        // Giữ chữ ký void gọi ngầm Async để tương thích nút Mở Thực đơn ở Layout
         private void LoadAllProducts()
+        {
+            _ = LoadAllProductsAsync();
+        }
+
+        private async Task LoadAllProductsAsync()
         {
             try
             {
-                _allProducts = _netClient.GetActiveProducts();
+                var products = await _netClient.GetActiveProductsAsync();
+                if (this.IsDisposed) return;
+
+                _allProducts = products;
                 BindProductList(_allProducts);
             }
             catch (Exception ex)
             {
-                ShowError("Lỗi tải danh sách thực đơn: " + ex.Message);
+                ShowNetworkErrorThrottled("Lỗi tải danh sách thực đơn: " + ex.Message);
             }
         }
 
@@ -246,7 +297,7 @@ namespace QuanLyCafe_Nhom8.GUI
             BindProductList(filtered);
         }
 
-        private void TableButton_Click(object sender, EventArgs e)
+        private async void TableButton_Click(object sender, EventArgs e)
         {
             if ((sender as Button)?.Tag is TableDTO table)
             {
@@ -259,18 +310,23 @@ namespace QuanLyCafe_Nhom8.GUI
                 lblSelectedTable.Text = $"ĐANG PHỤC VỤ: {_selectedTableName.ToUpper()} ({table.Status})";
                 picVietQR.Image = null;
 
-                LoadTablesToBoard(reloadFromDb: false);
-                LoadBillForSelectedTable();
+                await LoadTablesToBoardAsync(reloadFromDb: false);
+                await LoadBillForSelectedTableAsync();
             }
         }
 
-        private void LoadBillForSelectedTable()
+        private async Task LoadBillForSelectedTableAsync()
         {
-            if (_selectedTableId == -1) return;
+            int targetTableId = _selectedTableId;
+            if (targetTableId == -1) return;
 
             try
             {
-                DataTable dt = _netClient.GetBillDetailsByTable(_selectedTableId);
+                DataTable dt = await _netClient.GetBillDetailsByTableAsync(targetTableId);
+
+                // Nếu trong lúc chờ mạng mà thu ngân đã bấm sang bàn khác thì bỏ qua kết quả cũ
+                if (this.IsDisposed || targetTableId != _selectedTableId) return;
+
                 dgvBillDetails.DataSource = dt;
                 if (dgvBillDetails.Columns["BillDetailId"] != null)
                 {
@@ -304,7 +360,7 @@ namespace QuanLyCafe_Nhom8.GUI
             }
             catch (Exception ex)
             {
-                ShowError("Lỗi tải chi tiết hóa đơn: " + ex.Message);
+                ShowNetworkErrorThrottled("Lỗi tải chi tiết hóa đơn: " + ex.Message);
             }
         }
 
@@ -338,7 +394,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 int quantity = Convert.ToInt32(nudQuantity.Value);
 
                 await _netClient.AddItemToTableAsync(_selectedTableId, productId, quantity);
-                RefreshAll();
+                await RefreshAllAsync();
             }
             catch (Exception ex)
             {
@@ -346,7 +402,7 @@ namespace QuanLyCafe_Nhom8.GUI
             }
             finally
             {
-                if (btn != null) btn.Enabled = true;
+                if (btn != null && !btn.IsDisposed) btn.Enabled = true;
             }
         }
 
@@ -362,7 +418,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 if (sentCount > 0)
                 {
                     SmartPaymentService.PlaySuccessSound();
-                    LoadBillForSelectedTable();
+                    await LoadBillForSelectedTableAsync();
                     Info($"Đã đẩy {sentCount} món của [{_selectedTableName}] qua TCP Socket xuống màn hình Quầy Pha Chế!", "Đã gửi pha chế (TCP)");
                 }
                 else
@@ -376,7 +432,7 @@ namespace QuanLyCafe_Nhom8.GUI
             }
             finally
             {
-                if (btn != null) btn.Enabled = true;
+                if (btn != null && !btn.IsDisposed) btn.Enabled = true;
             }
         }
 
@@ -396,16 +452,19 @@ namespace QuanLyCafe_Nhom8.GUI
             // Chỉ món ĐÃ GỬI PHA CHẾ mới bắt buộc nhập tài khoản Quản lý/Admin để duyệt hủy
             if (isSentToKitchen)
             {
-                if (!RequestManagerApprovalDialog($"Hủy món ĐÃ GỬI PHA CHẾ [{itemName}] tại {_selectedTableName}", out managerName))
+                ManagerVerifyResponseDTO approval = await RequestManagerApprovalDialogAsync(
+                    $"Hủy món ĐÃ GỬI PHA CHẾ [{itemName}] tại {_selectedTableName}");
+                if (!approval.IsApproved)
                 {
                     return;
                 }
+                managerName = approval.ManagerFullName;
             }
 
             try
             {
                 await _netClient.RemoveBillDetailItemAsync(billDetailId, _selectedTableId, _selectedTableName, itemName, isSentToKitchen, managerName);
-                RefreshAll();
+                await RefreshAllAsync();
 
                 if (isSentToKitchen)
                 {
@@ -418,7 +477,7 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
-        private void btnApplyDiscount_Click(object sender, EventArgs e)
+        private async void btnApplyDiscount_Click(object sender, EventArgs e)
         {
             if (!EnsureHasBill("Bàn chưa có hóa đơn để áp dụng giảm giá!")) return;
 
@@ -431,7 +490,9 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
-            if (!RequestManagerApprovalDialog($"Giảm giá {requestedDiscount}% cho {_selectedTableName}", out string managerName))
+            ManagerVerifyResponseDTO approval = await RequestManagerApprovalDialogAsync(
+                $"Giảm giá {requestedDiscount}% cho {_selectedTableName}");
+            if (!approval.IsApproved)
             {
                 nudDiscount.Value = _approvedDiscountPercent;
                 return;
@@ -440,7 +501,7 @@ namespace QuanLyCafe_Nhom8.GUI
             _approvedDiscountPercent = requestedDiscount;
             _tableDiscounts[_selectedTableId] = requestedDiscount;
             UpdateTotalDisplay();
-            Info($"Đã duyệt giảm giá {_approvedDiscountPercent}% bởi Quản lý: {managerName}!", "Thành công");
+            Info($"Đã duyệt giảm giá {_approvedDiscountPercent}% bởi Quản lý: {approval.ManagerFullName}!", "Thành công");
         }
 
         private async void btnMoveTable_Click(object sender, EventArgs e)
@@ -463,7 +524,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
                 _selectedTableId = targetTable.TableId;
                 _selectedTableName = targetTable.TableName;
-                RefreshAll();
+                await RefreshAllAsync();
                 Info($"Đã chuyển sang [{_selectedTableName}] thành công!", "Chuyển bàn hoàn tất");
             }
             catch (Exception ex)
@@ -491,7 +552,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
                 _selectedTableId = targetTable.TableId;
                 _selectedTableName = targetTable.TableName;
-                RefreshAll();
+                await RefreshAllAsync();
                 Info($"Đã gộp chung hóa đơn vào [{_selectedTableName}] thành công!", "Gộp bàn hoàn tất");
             }
             catch (Exception ex)
@@ -517,20 +578,28 @@ namespace QuanLyCafe_Nhom8.GUI
             LoadQrImageSafe(picVietQR, FinalTotal, _selectedTableName);
         }
 
-        private void btnPrintBill_Click(object sender, EventArgs e)
+        private async void btnPrintBill_Click(object sender, EventArgs e)
         {
             if (!EnsureHasBill("Chưa có hóa đơn để in!")) return;
 
+            Button btn = sender as Button;
             try
             {
+                if (btn != null) btn.Enabled = false;
                 string method = cboPaymentMethod.SelectedItem?.ToString() ?? "Tiền mặt";
-                DataTable dtItems = _netClient.GetBillDetailsByTable(_selectedTableId);
+                DataTable dtItems = await _netClient.GetBillDetailsByTableAsync(_selectedTableId);
+                if (this.IsDisposed) return;
+
                 string receiptContent = BuildReceiptText(dtItems, method);
                 ShowReceiptPreviewDialog(receiptContent);
             }
             catch (Exception ex)
             {
                 ShowError("Lỗi khi tạo phiếu in: " + ex.Message);
+            }
+            finally
+            {
+                if (btn != null && !btn.IsDisposed) btn.Enabled = true;
             }
         }
 
@@ -561,7 +630,7 @@ namespace QuanLyCafe_Nhom8.GUI
                     nudDiscount.Value = 0;
                     lblSelectedTable.Text = $"ĐÃ HOÀN TẤT: {paidTableName.ToUpper()} ({StatusEmpty})";
 
-                    RefreshAll();
+                    await RefreshAllAsync();
                     SmartPaymentService.PlaySuccessSound();
                     Info($"Đã thanh toán thành công {paidTableName}!\n- Số tiền: {res.FinalAmount:N0} VNĐ\n- Nguồn tiền: {paymentMethod}\n- Trạng thái: Bàn đã Trống.", "Hoàn tất");
                 }
