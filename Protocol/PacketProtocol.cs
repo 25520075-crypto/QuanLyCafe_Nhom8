@@ -27,15 +27,19 @@ namespace Protocol
         ADD_ITEM_REQ, REMOVE_ITEM_REQ, SEND_KITCHEN_REQ,
         MOVE_TABLE_REQ, MERGE_TABLE_REQ,
         CHECKOUT_REQ, GET_VIETQR_REQ,
+        SYNC_OFFLINE_TX_REQ,         // [MỚI] Đồng bộ hóa đơn bán lúc Offline
 
         // 4. Quầy Pha Chế (KDS) & Thống kê
         GET_PENDING_KDS_REQ, KDS_COMPLETE_ITEM_REQ,
         STATS_REVENUE_REQ,
+        GET_AUDIT_LOGS_REQ,          // [MỚI] Lấy nhật ký hủy món qua Server
+        SHIFT_CLOSE_REQ,             // [MỚI] Chốt ca & phát thông báo nội bộ
 
         // 5. Server Push Broadcast & System
         TABLE_STATUS_CHANGED, MENU_UPDATED,
         KDS_NEW_ORDER, KDS_ITEM_DONE, CHAT_MESSAGE,
-        PING, PONG, ERROR, TABLE_BUSY, PERMISSION_DENIED
+        PING, PONG, ERROR, TABLE_BUSY, PERMISSION_DENIED,
+        AUTH_REQUIRED                // [MỚI] Chặn lệnh khi phiên chưa đăng nhập
     }
 
     public class PacketMessage

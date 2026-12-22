@@ -48,6 +48,7 @@ namespace Protocol
         public decimal UnitPrice { get; set; }
         public decimal SubTotal => Quantity * UnitPrice;
         public string KitchenStatus { get; set; }
+        public string Note { get; set; } = ""; // [MỚI] Ghi chú món (ít đường/đá...)
     }
 
     public class KitchenItemDTO
@@ -58,6 +59,7 @@ namespace Protocol
         public int Quantity { get; set; }
         public string OrderTime { get; set; }
         public string KitchenStatus { get; set; }
+        public string Note { get; set; } = ""; // [MỚI] Hiển thị ghi chú trên KDS
     }
 
     public class BillStatDTO
@@ -88,5 +90,47 @@ namespace Protocol
     public class QrResponseDTO
     {
         public string Base64Png { get; set; }
+    }
+
+    // ==================== [MỚI] CÁC DTO MỞ RỘNG GIAI ĐOẠN 5 ====================
+
+    public class AuditLogDTO
+    {
+        public int LogId { get; set; }
+        public string ActionType { get; set; }
+        public string Description { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    public class OfflineBillItemDTO
+    {
+        public int ProductId { get; set; }
+        public string ProductName { get; set; }
+        public int Quantity { get; set; }
+        public decimal UnitPrice { get; set; }
+        public string Note { get; set; } = "";
+    }
+
+    public class OfflineBillSyncDTO
+    {
+        public Guid ClientTxId { get; set; } = Guid.NewGuid();
+        public int TableId { get; set; }
+        public string TableName { get; set; }
+        public DateTime CheckInTimeUtc { get; set; }
+        public DateTime CheckOutTimeUtc { get; set; }
+        public int DiscountPercent { get; set; }
+        public string PaymentMethod { get; set; }
+        public decimal FinalAmount { get; set; }
+        public string StaffUsername { get; set; }
+        public List<OfflineBillItemDTO> Items { get; set; } = new List<OfflineBillItemDTO>();
+    }
+
+    public class OfflineSyncResponseDTO
+    {
+        public Guid ClientTxId { get; set; }
+        public bool IsDuplicate { get; set; }
+        public bool HasConflict { get; set; }
+        public int ServerBillId { get; set; }
+        public string Message { get; set; } = "";
     }
 }
