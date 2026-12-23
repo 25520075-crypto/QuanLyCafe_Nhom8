@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Configuration;
@@ -478,7 +478,6 @@ namespace QuanLyCafe_Nhom8.Services
             return JsonConvert.DeserializeObject<UserDTO>(res.PayloadJson);
         }
 
-        // ==================== API POS & KDS (TƯƠNG THÍCH FrmMainPOS / FrmKDS) ====================
         // ==================== API ASYNC CHUẨN (KHỬ ĐƠ UI) ====================
 
         public async Task<List<TableDTO>> GetAllTablesAsync()
@@ -489,7 +488,7 @@ namespace QuanLyCafe_Nhom8.Services
 
         public async Task<List<ProductDTO>> GetActiveProductsAsync()
         {
-            var res = await SendRequestAsync(MsgType.GET_ACTIVE_PRODUCTS_REQ).ConfigureAwait(false);
+                        var res = await SendRequestAsync(MsgType.GET_ACTIVE_PRODUCTS_REQ).ConfigureAwait(false);
             return DeserializeOrThrow<List<ProductDTO>>(res);
         }
 
@@ -505,9 +504,10 @@ namespace QuanLyCafe_Nhom8.Services
             dt.Columns.Add("Đơn giá", typeof(decimal));
             dt.Columns.Add("Thành tiền", typeof(decimal));
             dt.Columns.Add("Trạng thái", typeof(string));
+            dt.Columns.Add("Ghi chú", typeof(string));
 
             foreach (var it in items)
-                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus);
+                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus, it.Note ?? "");
             return dt;
         }
 
@@ -529,11 +529,13 @@ namespace QuanLyCafe_Nhom8.Services
             dt.Columns.Add("Số lượng", typeof(int));
             dt.Columns.Add("Giờ gọi", typeof(string));
             dt.Columns.Add("Trạng thái", typeof(string));
+            dt.Columns.Add("Ghi chú", typeof(string));
 
             foreach (var it in items)
-                dt.Rows.Add(it.BillDetailId, it.TableName, it.ProductName, it.Quantity, it.OrderTime, it.KitchenStatus);
+                dt.Rows.Add(it.BillDetailId, it.TableName, it.ProductName, it.Quantity, it.OrderTime, it.KitchenStatus, it.Note ?? "");
             return dt;
         }
+
         public List<TableDTO> GetAllTables()
         {
             var res = Task.Run(() => SendRequestAsync(MsgType.GET_TABLES_REQ)).GetAwaiter().GetResult();
@@ -558,9 +560,10 @@ namespace QuanLyCafe_Nhom8.Services
             dt.Columns.Add("Đơn giá", typeof(decimal));
             dt.Columns.Add("Thành tiền", typeof(decimal));
             dt.Columns.Add("Trạng thái", typeof(string));
+            dt.Columns.Add("Ghi chú", typeof(string));
 
             foreach (var it in items)
-                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus);
+                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus, it.Note ?? "");
             return dt;
         }
 
@@ -572,9 +575,9 @@ namespace QuanLyCafe_Nhom8.Services
             return dto.IsApproved;
         }
 
-        public async Task AddItemToTableAsync(int tableId, int productId, int quantity)
+        public async Task AddItemToTableAsync(int tableId, int productId, int quantity, string note = "")
         {
-            var res = await SendRequestAsync(MsgType.ADD_ITEM_REQ, new { TableId = tableId, ProductId = productId, Quantity = quantity }).ConfigureAwait(false);
+            var res = await SendRequestAsync(MsgType.ADD_ITEM_REQ, new { TableId = tableId, ProductId = productId, Quantity = quantity, Note = note ?? "" }).ConfigureAwait(false);
             if (!res.Success) throw new Exception(res.Message);
         }
 
@@ -644,9 +647,10 @@ namespace QuanLyCafe_Nhom8.Services
             dt.Columns.Add("Số lượng", typeof(int));
             dt.Columns.Add("Giờ gọi", typeof(string));
             dt.Columns.Add("Trạng thái", typeof(string));
+                        dt.Columns.Add("Ghi chú", typeof(string));
 
             foreach (var it in items)
-                dt.Rows.Add(it.BillDetailId, it.TableName, it.ProductName, it.Quantity, it.OrderTime, it.KitchenStatus);
+                dt.Rows.Add(it.BillDetailId, it.TableName, it.ProductName, it.Quantity, it.OrderTime, it.KitchenStatus, it.Note ?? "");
             return dt;
         }
 
@@ -701,7 +705,6 @@ namespace QuanLyCafe_Nhom8.Services
                 await SendChatAsync(msg);
             };
 
-
             // Cho phép bấm phím Enter để gửi tin nhắn luôn (tắt tiếng "bíp" mặc định của Windows)
             txt.KeyDown += (s, e) =>
             {
@@ -712,10 +715,10 @@ namespace QuanLyCafe_Nhom8.Services
                 }
             };
 
-
             f.Controls.AddRange(new Control[] { rtb, txt, btn });
             refresh();
             f.Show(parentForm);
         }
     }
 }
+
