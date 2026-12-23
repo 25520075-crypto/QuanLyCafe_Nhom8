@@ -1,30 +1,45 @@
 using System;
 using System.Data;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
 using Protocol;
-
 
 namespace QuanLyCafe_Nhom8.Services
 {
     public class UserProxyService
     {
-        
-        public bool UseNetworkClient { get; set; } = false;
+        public bool UseNetworkClient { get; set; } = true;
 
-        public UserDTO Login(string username, string password)
+        public async Task<UserDTO> LoginAsync(string username, string password)
         {
-            return _localDal.CheckLogin(username, password);
+            return await NetworkClient.Instance.LoginAsync(username, password);
         }
 
-        public bool CheckEmailExists(string email)
+        public async Task<bool> CheckEmailExistsAsync(string email)
         {
-            return _localDal.CheckEmailExist(email);
+            var res = await NetworkClient.Instance.SendRequestAsync(MsgType.FORGOT_SEND_OTP_REQ, new { Email = email });
+            return res != null && res.Success;
         }
 
-        public bool ResetPasswordByEmail(string email, string newPassword)
+        public async Task<bool> ResetPasswordByEmailAsync(string email, string otp, string newPassword)
         {
-            return _localDal.UpdatePasswordByEmail(email, newPassword);
+            var res = await NetworkClient.Instance.SendRequestAsync(MsgType.FORGOT_RESET_PASS_REQ, new
+            {
+                Email = email,
+                Otp = otp,
+                NewPassword = newPassword
+            });
+            return res != null && res.Success;
         }
 
-        public DataTable GetAllUsers() => _localDal.GetAllUsers();
+        public async Task<DataTable> GetAllUsersAsync()
+        {
+            var res = await NetworkClient.Instance.SendRequestAsync(MsgType.GET_USERS_REQ, new { });
+            if (res != null && res.Success && !string.IsNullOrEmpty(res.PayloadJson))
+            {
+                return JsonConvert.DeserializeObject<DataTable>(res.PayloadJson);
+            }
+            return new DataTable();
+        }
     }
 }
