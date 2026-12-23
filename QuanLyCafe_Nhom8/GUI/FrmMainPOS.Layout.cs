@@ -1,4 +1,4 @@
-﻿using Protocol;
+using Protocol;
 using QuanLyCafe_Nhom8.Services;
 using System;
 using System.Collections.Generic;
@@ -54,6 +54,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private Dictionary<Channel, Button> _mainTabButtons;
         private FlowLayoutPanel flpTables;
         private TextBox txtSearchProduct;
+        private TextBox txtNote;
         private ComboBox cboProducts;
         private ComboBox cboPaymentMethod;
         private NumericUpDown nudQuantity;
@@ -363,10 +364,26 @@ namespace QuanLyCafe_Nhom8.GUI
 
             Button btnAddItem = MakeButton("+ Thêm món", new Point(390, 75), new Size(110, 32), Theme.Green, btnAddItem_Click);
 
+            Label lblNote = new Label
+            {
+                Text = "Ghi chú:",
+                Font = Theme.Bold9,
+                ForeColor = Theme.Brown,
+                Location = new Point(15, 114),
+                AutoSize = true
+            };
+
+            txtNote = new TextBox
+            {
+                Location = new Point(88, 111),
+                Size = new Size(412, 26),
+                Font = Theme.Regular95
+            };
+
             dgvBillDetails = new DataGridView
             {
-                Location = new Point(15, 118),
-                Size = new Size(485, 385),
+                Location = new Point(15, 145),
+                Size = new Size(485, 358),
                 ReadOnly = true,
                 AllowUserToAddRows = false,
                 RowHeadersVisible = false,
@@ -426,7 +443,7 @@ namespace QuanLyCafe_Nhom8.GUI
             pnlCenter.Controls.AddRange(new Control[]
             {
                 lblSelectedTable, lblSearch, txtSearchProduct, cboProducts, nudQuantity,
-                btnAddItem, dgvBillDetails, btnSendKitchen, btnRemoveItem,
+                btnAddItem, lblNote, txtNote, dgvBillDetails, btnSendKitchen, btnRemoveItem,
                 lblDiscountTitle, nudDiscount, btnApplyDiscount, pnlTotalBox
             });
 
@@ -452,9 +469,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 BackColor = Theme.BgBoard,
                 BorderStyle = BorderStyle.FixedSingle,
                 SizeMode = PictureBoxSizeMode.Zoom
-            };
-
-            Button btnPrintBill = MakeButton("Xem & In hóa đơn", new Point(18, 434), new Size(276, 40), Theme.SlateBtn, btnPrintBill_Click);
+     };            Button btnPrintBill = MakeButton("Xem & In hóa đơn", new Point(18, 434), new Size(276, 40), Theme.SlateBtn, btnPrintBill_Click);
 
             Label lblMethod = new Label
             {
