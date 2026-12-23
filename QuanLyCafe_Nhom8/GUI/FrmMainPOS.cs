@@ -1,4 +1,4 @@
-﻿using Protocol;
+using Protocol;
 using QuanLyCafe_Nhom8.Services;
 using System;
 using System.Collections.Generic;
@@ -341,6 +341,11 @@ namespace QuanLyCafe_Nhom8.GUI
                         dgvBillDetails.Columns["Thành tiền"].DefaultCellStyle.Format = "N0";
                         dgvBillDetails.Columns["Thành tiền"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
                     }
+                    if (dgvBillDetails.Columns["Ghi chú"] != null)
+                    {
+                        dgvBillDetails.Columns["Ghi chú"].DefaultCellStyle.ForeColor = Color.FromArgb(176, 48, 42);
+                        dgvBillDetails.Columns["Ghi chú"].DefaultCellStyle.Font = new Font("Segoe UI", 9f, FontStyle.Italic);
+                    }
                 }
 
                 _currentRawTotal = 0;
@@ -392,8 +397,12 @@ namespace QuanLyCafe_Nhom8.GUI
                 if (btn != null) btn.Enabled = false;
                 int productId = Convert.ToInt32(cboProducts.SelectedValue);
                 int quantity = Convert.ToInt32(nudQuantity.Value);
+                string note = txtNote != null ? txtNote.Text.Trim() : "";
 
-                await _netClient.AddItemToTableAsync(_selectedTableId, productId, quantity);
+                await _netClient.AddItemToTableAsync(_selectedTableId, productId, quantity, note);
+
+                if (txtNote != null) txtNote.Clear();
+                nudQuantity.Value = 1;
                 await RefreshAllAsync();
             }
             catch (Exception ex)
@@ -519,7 +528,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 if (_tableDiscounts.TryGetValue(oldTableId, out int discount))
                 {
                     _tableDiscounts.Remove(oldTableId);
-                    _tableDiscounts[targetTable.TableId] = discount;
+                                        _tableDiscounts[targetTable.TableId] = discount;
                 }
 
                 _selectedTableId = targetTable.TableId;
