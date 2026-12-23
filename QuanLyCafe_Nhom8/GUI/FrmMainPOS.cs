@@ -16,11 +16,14 @@ namespace QuanLyCafe_Nhom8.GUI
         private enum Channel { DineIn, TakeAway, ShopeeXanh, Grab }
         private const string StatusEmpty = "Trống";
 
-        // Sử dụng NetworkClient (TCP/UDP Length-Prefix 4 byte)
         private readonly NetworkClient _netClient = NetworkClient.Instance;
         private List<ProductDTO> _allProducts = new List<ProductDTO>();
         private List<TableDTO> _cachedTables = new List<TableDTO>();
         private readonly Dictionary<int, int> _tableDiscounts = new Dictionary<int, int>();
+
+        // Giỏ hàng tạm theo từng bàn khi đang ở Chế độ Offline
+        private readonly Dictionary<int, List<OfflineBillItemDTO>> _offlineCarts = new Dictionary<int, List<OfflineBillItemDTO>>();
+        private readonly Dictionary<int, DateTime> _offlineCheckInTimes = new Dictionary<int, DateTime>();
 
         private int _selectedTableId = -1;
         private string _selectedTableName = "";
@@ -28,7 +31,13 @@ namespace QuanLyCafe_Nhom8.GUI
         private decimal _currentRawTotal = 0;
         private int _approvedDiscountPercent = 0;
 
-        // Cờ chống spam MessageBox lỗi liên tiếp khi mất kết nối Server
+        private bool _isOfflineMode = false;
+        private bool _isSyncingOutbox = false;
+
+        private Panel _pnlOfflineBanner;
+        private Label _lblOfflineBanner;
+        private Button _btnSyncNow;
+
         private DateTime _lastNetErrorShownUtc = DateTime.MinValue;
         private bool _isShowingNetError = false;
 
@@ -38,14 +47,86 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             InitializeComponent();
             BuildModernPosInterface();
+            BuildOfflineStatusBanner();
 
             _netClient.Start();
             _netClient.OnServerEventReceived += OnTcpServerEventReceived;
+            _netClient.OnConnectionStateChanged += OnTcpConnectionStateChanged;
 
-            this.Shown += async (s, e) =>
+            this.Shown += async (s, e) => await LoadInitialDataAsync();
+        }
+
+        private void BuildOfflineStatusBanner()
+        {
+            _pnlOfflineBanner = new Panel
             {
-                await LoadInitialDataAsync();
+                Dock = DockStyle.Bottom,
+                Height = 36,
+                BackColor = Color.FromArgb(192, 57, 43),
+                Visible = false,
+                Padding = new Padding(12, 4, 12, 4)
             };
+
+            _lblOfflineBanner = new Label
+            {
+                Dock = DockStyle.Fill,
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Text = "⚠ CHẾ ĐỘ OFFLINE — Đang bán hàng bằng dữ liệu lưu tạm"
+            };
+
+            _btnSyncNow = new Button
+            {
+                Dock = DockStyle.Right,
+                Width = 165,
+                Text = "🔄 Đồng bộ ngay",
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(192, 57, 43),
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            _btnSyncNow.FlatAppearance.BorderSize = 0;
+            _btnSyncNow.Click += async (s, e) => await SyncOfflineOutboxAsync(manualTrigger: true);
+
+            _pnlOfflineBanner.Controls.Add(_lblOfflineBanner);
+            _pnlOfflineBanner.Controls.Add(_btnSyncNow);
+            this.Controls.Add(_pnlOfflineBanner);
+            _pnlOfflineBanner.BringToFront();
+        }
+
+        private void UpdateOfflineBannerUI(string extraStatus = null)
+        {
+            if (this.IsDisposed || _pnlOfflineBanner == null) return;
+
+            int pending = OfflineOutboxService.GetPendingCount();
+
+            if (_isOfflineMode)
+            {
+                _pnlOfflineBanner.BackColor = Color.FromArgb(192, 57, 43);
+                _btnSyncNow.ForeColor = Color.FromArgb(192, 57, 43);
+                _btnSyncNow.Enabled = false;
+                _lblOfflineBanner.Text =
+                    $"⚠ CHẾ ĐỘ OFFLINE (Mất kết nối CafeServer) | Hàng đợi chờ đồng bộ: {pending} đơn" +
+                    (string.IsNullOrEmpty(extraStatus) ? "" : $" — {extraStatus}");
+                _pnlOfflineBanner.Visible = true;
+            }
+            else if (pending > 0 || _isSyncingOutbox)
+            {
+                _pnlOfflineBanner.BackColor = Color.FromArgb(230, 126, 34);
+                _btnSyncNow.ForeColor = Color.FromArgb(211, 84, 0);
+                _btnSyncNow.Enabled = !_isSyncingOutbox;
+                _lblOfflineBanner.Text = _isSyncingOutbox
+                    ? $"🔄 Đang tự động đồng bộ {pending} hóa đơn Offline lên CafeServer..."
+                    : $"🟠 Đã kết nối CafeServer — Còn {pending} hóa đơn Offline chưa đồng bộ" +
+                      (string.IsNullOrEmpty(extraStatus) ? "" : $" ({extraStatus})");
+                _pnlOfflineBanner.Visible = true;
+            }
+            else
+            {
+                _pnlOfflineBanner.Visible = false;
+            }
         }
 
         private async Task LoadInitialDataAsync()
@@ -58,25 +139,171 @@ namespace QuanLyCafe_Nhom8.GUI
 
                 if (this.IsDisposed) return;
 
+                _isOfflineMode = false;
                 _allProducts = productsTask.Result;
-                BindProductList(_allProducts);
                 _cachedTables = tablesTask.Result;
+
+                OfflineCacheService.Save(_cachedTables, _allProducts);
+
+                BindProductList(_allProducts);
                 await SwitchChannelTabAsync(Channel.DineIn, reloadFromDb: false);
+                UpdateOfflineBannerUI();
+
+                if (OfflineOutboxService.GetPendingCount() > 0)
+                {
+                    await SyncOfflineOutboxAsync(manualTrigger: false);
+                }
             }
             catch (Exception ex)
             {
-                ShowNetworkErrorThrottled("Không thể tải dữ liệu ban đầu từ CafeServer: " + ex.Message);
+                await EnterOfflineModeAsync("Không kết nối được CafeServer lúc khởi động: " + ex.Message);
             }
         }
 
-        // Lắng nghe sự kiện Realtime từ TCP Server đẩy về (< 1 giây)
-        private void OnTcpServerEventReceived(MsgType msgType, string payload)
+        private async Task EnterOfflineModeAsync(string reason = null)
+        {
+            if (this.IsDisposed) return;
+
+            bool firstSwitch = !_isOfflineMode;
+            _isOfflineMode = true;
+
+            if (_allProducts.Count == 0 || _cachedTables.Count == 0)
+            {
+                OfflineCatalogSnapshot snap = OfflineCacheService.Load();
+                if (_allProducts.Count == 0 && snap.Products != null && snap.Products.Count > 0)
+                {
+                    _allProducts = snap.Products;
+                    BindProductList(_allProducts);
+                }
+                if (_cachedTables.Count == 0 && snap.Tables != null && snap.Tables.Count > 0)
+                {
+                    _cachedTables = snap.Tables;
+                }
+            }
+
+            _approvedDiscountPercent = 0;
+            nudDiscount.Value = 0;
+
+            UpdateOfflineBannerUI();
+            await LoadTablesToBoardAsync(reloadFromDb: false);
+            await LoadBillForSelectedTableAsync();
+
+            if (firstSwitch && !string.IsNullOrEmpty(reason))
+            {
+                ShowNetworkErrorThrottled(
+                    "Mất kết nối tới CafeServer! Hệ thống đã chuyển sang CHẾ ĐỘ OFFLINE.\n" +
+                    "• Bạn vẫn có thể chọn bàn, thêm món, xuất VietQR thật và thanh toán bình thường.\n" +
+                    "• Hóa đơn sẽ được lưu tạm trên máy và tự đồng bộ khi Server kết nối lại.");
+            }
+        }
+
+        private async Task SyncOfflineOutboxAsync(bool manualTrigger)
+        {
+            if (_isSyncingOutbox || _isOfflineMode || this.IsDisposed) return;
+
+            List<OfflineBillSyncDTO> pendingList = OfflineOutboxService.LoadAll();
+            if (pendingList.Count == 0)
+            {
+                UpdateOfflineBannerUI();
+                if (manualTrigger) Info("Không có hóa đơn Offline nào đang chờ đồng bộ!");
+                return;
+            }
+
+            _isSyncingOutbox = true;
+            UpdateOfflineBannerUI();
+
+            int syncedCount = 0;
+            int duplicateCount = 0;
+            int conflictCount = 0;
+            string stopError = null;
+
+            try
+            {
+                foreach (OfflineBillSyncDTO tx in pendingList)
+                {
+                    try
+                    {
+                        OfflineSyncResponseDTO resp = await _netClient.SyncOfflineTransactionAsync(tx);
+                        if (resp != null)
+                        {
+                            OfflineOutboxService.RemoveById(tx.ClientTxId);
+                            syncedCount++;
+                            if (resp.IsDuplicate) duplicateCount++;
+                            if (resp.HasConflict) conflictCount++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        stopError = ex.Message;
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                _isSyncingOutbox = false;
+            }
+
+            if (this.IsDisposed) return;
+
+            UpdateOfflineBannerUI(stopError);
+
+            if (syncedCount > 0)
+            {
+                await RefreshAllAsync(reloadTablesFromDb: true);
+                SmartPaymentService.PlaySuccessSound();
+
+                StringBuilder msg = new StringBuilder();
+                msg.AppendLine($"Đã tự động đồng bộ thành công {syncedCount} hóa đơn Offline lên CafeServer!");
+                if (duplicateCount > 0) msg.AppendLine($"• Bỏ qua {duplicateCount} đơn trùng mã giao dịch (ClientTxId).");
+                if (conflictCount > 0) msg.AppendLine($"• Có {conflictCount} đơn ghi nhận xung đột bàn vào AuditLogs.");
+                if (!string.IsNullOrEmpty(stopError)) msg.AppendLine($"• Một số đơn còn lại chưa đồng bộ được: {stopError}");
+
+                Info(msg.ToString(), "Đồng bộ Offline hoàn tất");
+            }
+            else if (manualTrigger && !string.IsNullOrEmpty(stopError))
+            {
+                Warn($"Chưa thể đồng bộ hàng đợi Offline lên Server:\n{stopError}\n\n" +
+                     "(Các đơn vẫn được giữ nguyên trong file hàng đợi trên máy.)");
+            }
+        }
+
+        private void OnTcpConnectionStateChanged(bool connected, string statusText)
         {
             if (this.IsDisposed || !this.IsHandleCreated) return;
 
             this.BeginInvoke(new Action(async () =>
             {
                 if (this.IsDisposed) return;
+
+                if (!connected)
+                {
+                    await EnterOfflineModeAsync(statusText);
+                }
+                else
+                {
+                    bool wasOffline = _isOfflineMode;
+                    _isOfflineMode = false;
+                    UpdateOfflineBannerUI();
+
+                    if (wasOffline)
+                    {
+                        await LoadAllProductsAsync();
+                        await RefreshAllAsync(reloadTablesFromDb: true);
+                    }
+
+                    await SyncOfflineOutboxAsync(manualTrigger: false);
+                }
+            }));
+        }
+
+        private void OnTcpServerEventReceived(MsgType msgType, string payload)
+        {
+            if (this.IsDisposed || !this.IsHandleCreated) return;
+
+            this.BeginInvoke(new Action(async () =>
+            {
+                if (this.IsDisposed || _isOfflineMode) return;
 
                 if (msgType == MsgType.TABLE_STATUS_CHANGED || msgType == MsgType.KDS_ITEM_DONE)
                 {
@@ -92,6 +319,7 @@ namespace QuanLyCafe_Nhom8.GUI
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _netClient.OnServerEventReceived -= OnTcpServerEventReceived;
+            _netClient.OnConnectionStateChanged -= OnTcpConnectionStateChanged;
             base.OnFormClosing(e);
         }
 
@@ -115,7 +343,7 @@ namespace QuanLyCafe_Nhom8.GUI
             _lastNetErrorShownUtc = DateTime.UtcNow;
             try
             {
-                ShowError(msg, "Lỗi kết nối mạng");
+                Warn(msg);
             }
             finally
             {
@@ -150,7 +378,6 @@ namespace QuanLyCafe_Nhom8.GUI
             return Channel.DineIn;
         }
 
-        // Kiểm tra món trên dòng hiện tại đã gửi xuống quầy pha chế hay chưa
         private bool IsItemSentToKitchen(DataGridViewRow row)
         {
             if (row == null) return false;
@@ -158,33 +385,45 @@ namespace QuanLyCafe_Nhom8.GUI
             foreach (DataGridViewCell cell in row.Cells)
             {
                 if (cell.Value == null) continue;
-
-                if (cell.Value is bool isSentBool)
-                {
-                    return isSentBool;
-                }
+                if (cell.Value is bool isSentBool) return isSentBool;
 
                 string val = cell.Value.ToString().Trim().ToLowerInvariant();
-
-                if (val.Contains("nháp") || val.Contains("chưa gửi") || val.Contains("mới gọi") || val.Contains("chờ xác nhận"))
-                {
+                if (val.Contains("nháp") || val.Contains("chưa gửi") || val.Contains("mới gọi") || val.Contains("chờ xác nhận") || val.Contains("offline"))
                     return false;
-                }
 
                 if (val.Contains("đã gửi") || val.Contains("chờ pha") || val.Contains("đang pha") ||
                     val.Contains("đang làm") || val.Contains("hoàn thành") || val.Contains("đã xong") ||
                     val.Contains("pha chế") || val.Contains("đã phục vụ"))
-                {
                     return true;
-                }
             }
 
             return false;
         }
 
+        private DataTable BuildOfflineBillDataTable(int tableId)
+        {
+            DataTable dt = new DataTable();
+            dt.Columns.Add("BillDetailId", typeof(int));
+            dt.Columns.Add("Tên món", typeof(string));
+            dt.Columns.Add("SL", typeof(int));
+            dt.Columns.Add("Đơn giá", typeof(decimal));
+            dt.Columns.Add("Thành tiền", typeof(decimal));
+            dt.Columns.Add("Trạng thái", typeof(string));
+
+            if (_offlineCarts.TryGetValue(tableId, out List<OfflineBillItemDTO> items))
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    OfflineBillItemDTO it = items[i];
+                    dt.Rows.Add(i + 1, it.ProductName, it.Quantity, it.UnitPrice, it.Quantity * it.UnitPrice, "Lưu tạm (Offline)");
+                }
+            }
+
+            return dt;
+        }
+
         // ==================== XỬ LÝ SƠ ĐỒ BÀN & THỰC ĐƠN ====================
 
-        // Giữ chữ ký void để nút Tab bên FrmMainPOS.Layout.cs không cần sửa
         private void SwitchChannelTab(Channel channel, bool reloadFromDb = false)
         {
             _ = SwitchChannelTabAsync(channel, reloadFromDb);
@@ -209,50 +448,59 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             try
             {
-                if (reloadFromDb || _cachedTables.Count == 0)
+                if (!_isOfflineMode && (reloadFromDb || _cachedTables.Count == 0))
                 {
                     _cachedTables = await _netClient.GetAllTablesAsync();
+                    OfflineCacheService.Save(_cachedTables, _allProducts);
                 }
-
-                if (this.IsDisposed) return;
-
-                ClearAndDispose(flpTables);
-                flpTables.SuspendLayout();
-
-                foreach (TableDTO table in _cachedTables)
-                {
-                    if (GetChannel(table.TableName) != _currentChannel) continue;
-
-                    bool isEmpty = table.Status == StatusEmpty;
-                    bool isSelected = table.TableId == _selectedTableId;
-                    string title = isSelected
-                        ? $"✔ {table.TableName}\n({table.Status})"
-                        : $"{table.TableName}\n({table.Status})";
-
-                    Button btn = MakeButton(
-                        title,
-                        Point.Empty,
-                        new Size(128, 96),
-                        isEmpty ? Theme.Green : Theme.Orange,
-                        TableButton_Click);
-
-                    btn.Margin = new Padding(6);
-                    btn.Tag = table;
-                    btn.FlatAppearance.BorderSize = isSelected ? 4 : 0;
-                    btn.FlatAppearance.BorderColor = Theme.Brown;
-
-                    flpTables.Controls.Add(btn);
-                }
-
-                flpTables.ResumeLayout();
             }
             catch (Exception ex)
             {
-                ShowNetworkErrorThrottled("Lỗi tải sơ đồ bàn: " + ex.Message);
+                if (!_isOfflineMode)
+                {
+                    await EnterOfflineModeAsync(ex.Message);
+                    return;
+                }
             }
+
+            if (this.IsDisposed) return;
+
+            ClearAndDispose(flpTables);
+            flpTables.SuspendLayout();
+
+            foreach (TableDTO table in _cachedTables)
+            {
+                if (GetChannel(table.TableName) != _currentChannel) continue;
+
+                bool hasOfflineItems = _offlineCarts.TryGetValue(table.TableId, out List<OfflineBillItemDTO> cart) && cart.Count > 0;
+                string displayStatus = _isOfflineMode
+                    ? (hasOfflineItems ? "Có khách (Offline)" : "Trống (Offline)")
+                    : table.Status;
+
+                bool isEmpty = _isOfflineMode ? !hasOfflineItems : (table.Status == StatusEmpty);
+                bool isSelected = table.TableId == _selectedTableId;
+                string title = isSelected
+                    ? $"✔ {table.TableName}\n({displayStatus})"
+                    : $"{table.TableName}\n({displayStatus})";
+
+                Button btn = MakeButton(
+                    title,
+                    Point.Empty,
+                    new Size(128, 96),
+                    isEmpty ? Theme.Green : Theme.Orange,
+                    TableButton_Click);
+
+                btn.Margin = new Padding(6);
+                btn.Tag = table;
+                btn.FlatAppearance.BorderSize = isSelected ? 4 : 0;
+                btn.FlatAppearance.BorderColor = Theme.Brown;
+
+                flpTables.Controls.Add(btn);
+            }
+
+            flpTables.ResumeLayout();
         }
 
-        // Giữ chữ ký void gọi ngầm Async để tương thích nút Mở Thực đơn ở Layout
         private void LoadAllProducts()
         {
             _ = LoadAllProductsAsync();
@@ -260,17 +508,20 @@ namespace QuanLyCafe_Nhom8.GUI
 
         private async Task LoadAllProductsAsync()
         {
+            if (_isOfflineMode) return;
+
             try
             {
-                var products = await _netClient.GetActiveProductsAsync();
+                List<ProductDTO> products = await _netClient.GetActiveProductsAsync();
                 if (this.IsDisposed) return;
 
                 _allProducts = products;
+                OfflineCacheService.Save(_cachedTables, _allProducts);
                 BindProductList(_allProducts);
             }
             catch (Exception ex)
             {
-                ShowNetworkErrorThrottled("Lỗi tải danh sách thực đơn: " + ex.Message);
+                await EnterOfflineModeAsync(ex.Message);
             }
         }
 
@@ -304,11 +555,13 @@ namespace QuanLyCafe_Nhom8.GUI
                 _selectedTableId = table.TableId;
                 _selectedTableName = table.TableName;
 
-                _approvedDiscountPercent = _tableDiscounts.TryGetValue(_selectedTableId, out int savedDiscount) ? savedDiscount : 0;
+                _approvedDiscountPercent = (!_isOfflineMode && _tableDiscounts.TryGetValue(_selectedTableId, out int savedDiscount))
+                    ? savedDiscount : 0;
                 nudDiscount.Value = _approvedDiscountPercent;
 
-                lblSelectedTable.Text = $"ĐANG PHỤC VỤ: {_selectedTableName.ToUpper()} ({table.Status})";
-                picVietQR.Image = null;
+                string statusLabel = _isOfflineMode ? "OFFLINE" : table.Status;
+                lblSelectedTable.Text = $"ĐANG PHỤC VỤ: {_selectedTableName.ToUpper()} ({statusLabel})";
+                ReplaceQrImage(null);
 
                 await LoadTablesToBoardAsync(reloadFromDb: false);
                 await LoadBillForSelectedTableAsync();
@@ -320,58 +573,77 @@ namespace QuanLyCafe_Nhom8.GUI
             int targetTableId = _selectedTableId;
             if (targetTableId == -1) return;
 
-            try
+            DataTable dt;
+            if (_isOfflineMode)
             {
-                DataTable dt = await _netClient.GetBillDetailsByTableAsync(targetTableId);
-
-                // Nếu trong lúc chờ mạng mà thu ngân đã bấm sang bàn khác thì bỏ qua kết quả cũ
-                if (this.IsDisposed || targetTableId != _selectedTableId) return;
-
-                dgvBillDetails.DataSource = dt;
-                if (dgvBillDetails.Columns["BillDetailId"] != null)
-                {
-                    dgvBillDetails.Columns["BillDetailId"].Visible = false;
-                    if (dgvBillDetails.Columns["Đơn giá"] != null)
-                    {
-                        dgvBillDetails.Columns["Đơn giá"].DefaultCellStyle.Format = "N0";
-                        dgvBillDetails.Columns["Đơn giá"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-                    }
-                    if (dgvBillDetails.Columns["Thành tiền"] != null)
-                    {
-                        dgvBillDetails.Columns["Thành tiền"].DefaultCellStyle.Format = "N0";
-                        dgvBillDetails.Columns["Thành tiền"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-                    }
-                }
-
-                _currentRawTotal = 0;
-                foreach (DataRow row in dt.Rows)
-                {
-                    _currentRawTotal += Convert.ToDecimal(row["Thành tiền"]);
-                }
-
-                if (_currentRawTotal <= 0)
-                {
-                    _approvedDiscountPercent = 0;
-                    _tableDiscounts.Remove(_selectedTableId);
-                    nudDiscount.Value = 0;
-                }
-
-                UpdateTotalDisplay();
+                dt = BuildOfflineBillDataTable(targetTableId);
             }
-            catch (Exception ex)
+            else
             {
-                ShowNetworkErrorThrottled("Lỗi tải chi tiết hóa đơn: " + ex.Message);
+                try
+                {
+                    dt = await _netClient.GetBillDetailsByTableAsync(targetTableId);
+                }
+                catch (Exception ex)
+                {
+                    await EnterOfflineModeAsync(ex.Message);
+                    return;
+                }
             }
+
+            if (this.IsDisposed || targetTableId != _selectedTableId) return;
+
+            dgvBillDetails.DataSource = dt;
+            if (dgvBillDetails.Columns["BillDetailId"] != null)
+            {
+                dgvBillDetails.Columns["BillDetailId"].Visible = false;
+                if (dgvBillDetails.Columns["Đơn giá"] != null)
+                {
+                    dgvBillDetails.Columns["Đơn giá"].DefaultCellStyle.Format = "N0";
+                    dgvBillDetails.Columns["Đơn giá"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                }
+                if (dgvBillDetails.Columns["Thành tiền"] != null)
+                {
+                    dgvBillDetails.Columns["Thành tiền"].DefaultCellStyle.Format = "N0";
+                    dgvBillDetails.Columns["Thành tiền"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                }
+            }
+
+            _currentRawTotal = 0;
+            foreach (DataRow row in dt.Rows)
+            {
+                _currentRawTotal += Convert.ToDecimal(row["Thành tiền"]);
+            }
+
+            if (_currentRawTotal <= 0)
+            {
+                _approvedDiscountPercent = 0;
+                _tableDiscounts.Remove(_selectedTableId);
+                nudDiscount.Value = 0;
+            }
+
+            UpdateTotalDisplay();
         }
 
         private void UpdateTotalDisplay()
         {
+            string modeSuffix = _isOfflineMode ? " [OFFLINE]" : "";
             lblTotalAmount.Text = _approvedDiscountPercent > 0
-                ? $"TỔNG THANH TOÁN (Giảm {_approvedDiscountPercent}%): {FinalTotal:N0} VNĐ"
-                : $"TỔNG THANH TOÁN: {FinalTotal:N0} VNĐ";
+                ? $"TỔNG THANH TOÁN (Giảm {_approvedDiscountPercent}%): {FinalTotal:N0} VNĐ{modeSuffix}"
+                : $"TỔNG THANH TOÁN: {FinalTotal:N0} VNĐ{modeSuffix}";
         }
 
-        // ==================== SỰ KIỆN NGHIỆP VỤ POS QUA TCP NETWORKCLIENT ====================
+        private void ReplaceQrImage(Image newImage)
+        {
+            Image old = picVietQR.Image;
+            picVietQR.Image = newImage;
+            if (old != null && !ReferenceEquals(old, newImage))
+            {
+                old.Dispose();
+            }
+        }
+
+        // ==================== SỰ KIỆN NGHIỆP VỤ POS (ONLINE & OFFLINE-FIRST) ====================
 
         private async void btnAddItem_Click(object sender, EventArgs e)
         {
@@ -386,19 +658,28 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
+            int productId = Convert.ToInt32(cboProducts.SelectedValue);
+            int quantity = Convert.ToInt32(nudQuantity.Value);
+
+            if (_isOfflineMode)
+            {
+                AddItemOffline(productId, quantity);
+                await RefreshAllAsync(reloadTablesFromDb: false);
+                return;
+            }
+
             Button btn = sender as Button;
             try
             {
                 if (btn != null) btn.Enabled = false;
-                int productId = Convert.ToInt32(cboProducts.SelectedValue);
-                int quantity = Convert.ToInt32(nudQuantity.Value);
-
                 await _netClient.AddItemToTableAsync(_selectedTableId, productId, quantity);
                 await RefreshAllAsync();
             }
             catch (Exception ex)
             {
-                ShowError("Lỗi khi thêm món: " + ex.Message);
+                await EnterOfflineModeAsync(ex.Message);
+                AddItemOffline(productId, quantity);
+                await RefreshAllAsync(reloadTablesFromDb: false);
             }
             finally
             {
@@ -406,8 +687,44 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
+        private void AddItemOffline(int productId, int quantity)
+        {
+            ProductDTO prod = cboProducts.SelectedItem as ProductDTO
+                ?? _allProducts.FirstOrDefault(p => p.ProductId == productId);
+            if (prod == null) return;
+
+            if (!_offlineCarts.TryGetValue(_selectedTableId, out List<OfflineBillItemDTO> cart))
+            {
+                cart = new List<OfflineBillItemDTO>();
+                _offlineCarts[_selectedTableId] = cart;
+                _offlineCheckInTimes[_selectedTableId] = DateTime.UtcNow;
+            }
+
+            OfflineBillItemDTO existing = cart.FirstOrDefault(x => x.ProductId == prod.ProductId);
+            if (existing != null)
+            {
+                existing.Quantity += quantity;
+            }
+            else
+            {
+                cart.Add(new OfflineBillItemDTO
+                {
+                    ProductId = prod.ProductId,
+                    ProductName = prod.ProductName,
+                    Quantity = quantity,
+                    UnitPrice = prod.Price,
+                    Note = ""
+                });
+            }
+        }
+
         private async void btnSendKitchen_Click(object sender, EventArgs e)
         {
+            if (_isOfflineMode)
+            {
+                Warn("Đang ở Chế độ Offline (mất kết nối CafeServer). Không thể đẩy đơn realtime xuống Quầy Pha Chế!");
+                return;
+            }
             if (!EnsureHasBill("Chưa có món nào trong bàn để gửi pha chế!")) return;
 
             Button btn = sender as Button;
@@ -445,19 +762,35 @@ namespace QuanLyCafe_Nhom8.GUI
             }
 
             int billDetailId = Convert.ToInt32(dgvBillDetails.CurrentRow.Cells["BillDetailId"].Value);
+
+            if (_isOfflineMode)
+            {
+                if (_offlineCarts.TryGetValue(_selectedTableId, out List<OfflineBillItemDTO> cart))
+                {
+                    int idx = billDetailId - 1;
+                    if (idx >= 0 && idx < cart.Count)
+                    {
+                        cart.RemoveAt(idx);
+                        if (cart.Count == 0)
+                        {
+                            _offlineCarts.Remove(_selectedTableId);
+                            _offlineCheckInTimes.Remove(_selectedTableId);
+                        }
+                    }
+                }
+                await RefreshAllAsync(reloadTablesFromDb: false);
+                return;
+            }
+
             string itemName = dgvBillDetails.CurrentRow.Cells["Tên món"].Value.ToString();
             bool isSentToKitchen = IsItemSentToKitchen(dgvBillDetails.CurrentRow);
             string managerName = "";
 
-            // Chỉ món ĐÃ GỬI PHA CHẾ mới bắt buộc nhập tài khoản Quản lý/Admin để duyệt hủy
             if (isSentToKitchen)
             {
                 ManagerVerifyResponseDTO approval = await RequestManagerApprovalDialogAsync(
                     $"Hủy món ĐÃ GỬI PHA CHẾ [{itemName}] tại {_selectedTableName}");
-                if (!approval.IsApproved)
-                {
-                    return;
-                }
+                if (!approval.IsApproved) return;
                 managerName = approval.ManagerFullName;
             }
 
@@ -479,6 +812,12 @@ namespace QuanLyCafe_Nhom8.GUI
 
         private async void btnApplyDiscount_Click(object sender, EventArgs e)
         {
+            if (_isOfflineMode)
+            {
+                nudDiscount.Value = 0;
+                Warn("Đang ở Chế độ Offline — tạm khóa giảm giá yêu cầu duyệt Quản lý từ xa!");
+                return;
+            }
             if (!EnsureHasBill("Bàn chưa có hóa đơn để áp dụng giảm giá!")) return;
 
             int requestedDiscount = Convert.ToInt32(nudDiscount.Value);
@@ -506,6 +845,11 @@ namespace QuanLyCafe_Nhom8.GUI
 
         private async void btnMoveTable_Click(object sender, EventArgs e)
         {
+            if (_isOfflineMode)
+            {
+                Warn("Đang ở Chế độ Offline — tạm khóa Chuyển bàn để tránh xung đột dữ liệu giữa các máy POS!");
+                return;
+            }
             if (!EnsureHasBill("Vui lòng chọn bàn đang có khách cần chuyển đi!")) return;
 
             TableDTO targetTable = ShowVisualTableSelectorDialog(isMoveToEmptyMode: true);
@@ -535,6 +879,11 @@ namespace QuanLyCafe_Nhom8.GUI
 
         private async void btnMergeTable_Click(object sender, EventArgs e)
         {
+            if (_isOfflineMode)
+            {
+                Warn("Đang ở Chế độ Offline — tạm khóa Gộp bàn để tránh xung đột dữ liệu giữa các máy POS!");
+                return;
+            }
             if (!EnsureHasBill("Vui lòng chọn bàn đang có khách cần gộp!")) return;
 
             TableDTO targetTable = ShowVisualTableSelectorDialog(isMoveToEmptyMode: false);
@@ -561,7 +910,7 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
-        private void btnGenerateQR_Click(object sender, EventArgs e)
+        private async void btnGenerateQR_Click(object sender, EventArgs e)
         {
             if (_selectedTableId == -1)
             {
@@ -575,6 +924,16 @@ namespace QuanLyCafe_Nhom8.GUI
             }
 
             cboPaymentMethod.SelectedItem = "Chuyển khoản QR";
+
+            if (_isOfflineMode)
+            {
+                decimal amount = FinalTotal;
+                string tableName = _selectedTableName;
+                Bitmap bmp = await Task.Run(() => SmartPaymentService.GetQrBitmap(amount, tableName));
+                if (!this.IsDisposed) ReplaceQrImage(bmp);
+                return;
+            }
+
             LoadQrImageSafe(picVietQR, FinalTotal, _selectedTableName);
         }
 
@@ -587,7 +946,10 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 if (btn != null) btn.Enabled = false;
                 string method = cboPaymentMethod.SelectedItem?.ToString() ?? "Tiền mặt";
-                DataTable dtItems = await _netClient.GetBillDetailsByTableAsync(_selectedTableId);
+                DataTable dtItems = _isOfflineMode
+                    ? BuildOfflineBillDataTable(_selectedTableId)
+                    : await _netClient.GetBillDetailsByTableAsync(_selectedTableId);
+
                 if (this.IsDisposed) return;
 
                 string receiptContent = BuildReceiptText(dtItems, method);
@@ -610,6 +972,12 @@ namespace QuanLyCafe_Nhom8.GUI
             string paymentMethod = cboPaymentMethod.SelectedItem?.ToString() ?? "Tiền mặt";
             decimal expectedTotal = FinalTotal;
 
+            if (_isOfflineMode)
+            {
+                await CheckoutOfflineAsync(paymentMethod, expectedTotal);
+                return;
+            }
+
             DialogResult confirm = MessageBox.Show(
                 $"Xác nhận đã nhận đủ [{expectedTotal:N0} VNĐ] cho [{_selectedTableName}]?\n- Hình thức: {paymentMethod}\n- Bàn/Đơn sẽ tự động chuyển về trạng thái Trống.",
                 "Xác nhận thanh toán",
@@ -625,7 +993,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 {
                     string paidTableName = _selectedTableName;
                     _tableDiscounts.Remove(_selectedTableId);
-                    picVietQR.Image = null;
+                    ReplaceQrImage(null);
                     _approvedDiscountPercent = 0;
                     nudDiscount.Value = 0;
                     lblSelectedTable.Text = $"ĐÃ HOÀN TẤT: {paidTableName.ToUpper()} ({StatusEmpty})";
@@ -643,6 +1011,64 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 ShowError("Lỗi khi thanh toán: " + ex.Message);
             }
+        }
+
+        private async Task CheckoutOfflineAsync(string paymentMethod, decimal expectedTotal)
+        {
+            DialogResult confirm = MessageBox.Show(
+                $"[CHẾ ĐỘ OFFLINE]\nXác nhận đã thu đủ [{expectedTotal:N0} VNĐ] cho [{_selectedTableName}]?\n" +
+                $"• Hình thức: {paymentMethod}\n" +
+                $"• Hóa đơn sẽ được lưu tạm vào hàng đợi cục bộ và tự động đồng bộ khi CafeServer kết nối lại.",
+                "Thanh toán Offline",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (confirm != DialogResult.Yes) return;
+
+            if (!_offlineCarts.TryGetValue(_selectedTableId, out List<OfflineBillItemDTO> items) || items.Count == 0)
+            {
+                Warn("Không tìm thấy món trong giỏ Offline!");
+                return;
+            }
+
+            OfflineBillSyncDTO tx = new OfflineBillSyncDTO
+            {
+                ClientTxId = Guid.NewGuid(),
+                TableId = _selectedTableId,
+                TableName = _selectedTableName,
+                CheckInTimeUtc = _offlineCheckInTimes.TryGetValue(_selectedTableId, out DateTime checkIn) ? checkIn : DateTime.UtcNow,
+                CheckOutTimeUtc = DateTime.UtcNow,
+                DiscountPercent = 0,
+                PaymentMethod = paymentMethod,
+                FinalAmount = expectedTotal,
+                StaffUsername = Environment.UserName,
+                Items = items.Select(i => new OfflineBillItemDTO
+                {
+                    ProductId = i.ProductId,
+                    ProductName = i.ProductName,
+                    Quantity = i.Quantity,
+                    UnitPrice = i.UnitPrice,
+                    Note = i.Note
+                }).ToList()
+            };
+
+            OfflineOutboxService.Enqueue(tx);
+
+            string paidTableName = _selectedTableName;
+            _offlineCarts.Remove(_selectedTableId);
+            _offlineCheckInTimes.Remove(_selectedTableId);
+            ReplaceQrImage(null);
+            lblSelectedTable.Text = $"ĐÃ LƯU OFFLINE: {paidTableName.ToUpper()} (Chờ đồng bộ)";
+
+            UpdateOfflineBannerUI();
+            await RefreshAllAsync(reloadTablesFromDb: false);
+            SmartPaymentService.PlaySuccessSound();
+
+            Info($"Đã lưu hóa đơn Offline cho [{paidTableName}] thành công!\n" +
+                 $"• Mã giao dịch (ClientTxId): {tx.ClientTxId}\n" +
+                 $"• Số tiền: {tx.FinalAmount:N0} VNĐ ({paymentMethod})\n" +
+                 $"• Hàng đợi hiện có: {OfflineOutboxService.GetPendingCount()} đơn chờ đồng bộ.",
+                 "Thanh toán Offline hoàn tất");
         }
 
         private void FrmMainPOS_Load_1(object sender, EventArgs e)
