@@ -329,26 +329,27 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
-        private async void BtnChotCa_Click(object sender, EventArgs e)
-        {
-            try
-            {
-                var res = await NetworkClient.Instance.SendRequestAsync(MsgType.SHIFT_CLOSE_REQ, new
-                {
-                    OrderCount = soDon,
-                    TotalRevenue = tongTien
-                });
+             private async void BtnChotCa_Click(object sender, EventArgs e)
+     {
+         try
+         {
+             string msg = $"[CHỐT CA] Tổng số đơn: {soDon} | Tổng doanh thu: {tongTien:N0} VNĐ ({DateTime.Now:HH:mm dd/MM/yyyy})";
 
-                MessageBox.Show(res != null && res.Success
-                    ? "Đã chốt ca và gửi thông báo vào khung Chat nội bộ (LAN)!"
-                    : (res?.Message ?? "Chốt ca thất bại!"),
-                    "Chốt ca", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Lỗi chốt ca: " + ex.Message);
-            }
-        }
+             var res = await NetworkClient.Instance.SendRequestAsync(MsgType.CHAT_MESSAGE, new
+             {
+                 Message = msg
+             });
+
+             MessageBox.Show(res != null && res.Success
+                 ? "Đã chốt ca và gửi tổng kết doanh thu vào khung Chat nội bộ (LAN)!"
+                 : (res?.Message ?? "Chốt ca thất bại!"),
+                 "Chốt ca", MessageBoxButtons.OK, MessageBoxIcon.Information);
+         }
+         catch (Exception ex)
+         {
+             MessageBox.Show("Lỗi chốt ca: " + ex.Message);
+         }
+     }
 
         private async void BtnHuy_Click(object sender, EventArgs e)
         {
