@@ -170,7 +170,14 @@ namespace QuanLyCafe_Nhom8.GUI
                 DataTable dt = await _netClient.GetPendingKitchenItemsAsync();
                 if (this.IsDisposed) return;
 
-                dgvPending.DataSource = dt;
+                             dgvPending.DataSource = dt;
+             if (dgvPending.Columns.Contains("Note"))
+             {
+                 dgvPending.Columns["Note"].HeaderText = "Ghi chú";
+                 dgvPending.Columns["Note"].DefaultCellStyle.ForeColor = Color.FromArgb(198, 40, 40);
+                 dgvPending.Columns["Note"].DefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Italic);
+             }
+
                 lblCount.Text = $"Đang chờ: {dt.Rows.Count} món";
             }
             catch (Exception ex)
