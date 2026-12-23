@@ -534,6 +534,12 @@ namespace QuanLyCafe_Nhom8.Services
                 dt.Rows.Add(it.BillDetailId, it.TableName, it.ProductName, it.Quantity, it.OrderTime, it.KitchenStatus);
             return dt;
         }
+        public async Task<OfflineSyncResponseDTO> SyncOfflineTransactionAsync(OfflineBillSyncDTO tx)
+        {
+            var res = await SendRequestAsync(MsgType.SYNC_OFFLINE_TX_REQ, tx).ConfigureAwait(false);
+            return DeserializeOrThrow<OfflineSyncResponseDTO>(res);
+        }
+
         public List<TableDTO> GetAllTables()
         {
             var res = Task.Run(() => SendRequestAsync(MsgType.GET_TABLES_REQ)).GetAwaiter().GetResult();
