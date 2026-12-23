@@ -82,7 +82,7 @@ BEGIN
 END
 GO
 
--- 6. Bảng BillDetails: Lưu chi tiết từng món khách gọi và trạng thái pha chế (Chờ xác nhận / Chờ pha chế / Đã phục vụ)
+-- 6. Bảng BillDetails: Lưu chi tiết từng món khách gọi, ghi chú pha chế (Note) và trạng thái pha chế
 IF OBJECT_ID('dbo.BillDetails', 'U') IS NULL
 BEGIN
     CREATE TABLE BillDetails (
@@ -91,8 +91,15 @@ BEGIN
         ProductId INT NOT NULL FOREIGN KEY REFERENCES Products(ProductId),
         Quantity INT NOT NULL CHECK (Quantity > 0),
         UnitPrice DECIMAL(18,0) NOT NULL,
+        Note NVARCHAR(255) NOT NULL DEFAULT N'',
         KitchenStatus NVARCHAR(30) NOT NULL DEFAULT N'Chờ xác nhận'
     );
+END
+ELSE IF COL_LENGTH('dbo.BillDetails', 'Note') IS NULL
+BEGIN
+    ALTER TABLE dbo.BillDetails
+        ADD Note NVARCHAR(255) NOT NULL
+            CONSTRAINT DF_BillDetails_Note DEFAULT N'';
 END
 GO
 
