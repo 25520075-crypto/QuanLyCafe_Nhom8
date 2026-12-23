@@ -179,14 +179,10 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             try
             {
-                var res = await NetworkClient.Instance.SendAsync(new PacketMessage
+                var res = await NetworkClient.Instance.SendRequestAsync(MsgType.STATS_REVENUE_REQ, new
                 {
-                    Type = MsgType.STATS_REVENUE_REQ,
-                    PayloadJson = JsonConvert.SerializeObject(new
-                    {
-                        FromDate = dtpTu.Value.Date.ToString("yyyy-MM-dd"),
-                        ToDate = dtpDen.Value.Date.ToString("yyyy-MM-dd")
-                    })
+                    FromDate = dtpTu.Value.Date.ToString("yyyy-MM-dd"),
+                    ToDate = dtpDen.Value.Date.ToString("yyyy-MM-dd")
                 });
 
                 if (res == null || !res.Success)
@@ -266,7 +262,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
-            var items = doanhThuTheoNgay.Reverse().Take(7).ToList();
+            var items = doanhThuTheoNgay.Take(7).Reverse().ToList();
             decimal maxVal = items.Max(x => x.Value);
             if (maxVal <= 0) maxVal = 1;
 
@@ -337,14 +333,10 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             try
             {
-                var res = await NetworkClient.Instance.SendAsync(new PacketMessage
+                var res = await NetworkClient.Instance.SendRequestAsync(MsgType.SHIFT_CLOSE_REQ, new
                 {
-                    Type = MsgType.SHIFT_CLOSE_REQ,
-                    PayloadJson = JsonConvert.SerializeObject(new
-                    {
-                        OrderCount = soDon,
-                        TotalRevenue = tongTien
-                    })
+                    OrderCount = soDon,
+                    TotalRevenue = tongTien
                 });
 
                 MessageBox.Show(res != null && res.Success
@@ -362,11 +354,7 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             try
             {
-                var res = await NetworkClient.Instance.SendAsync(new PacketMessage
-                {
-                    Type = MsgType.GET_AUDIT_LOGS_REQ,
-                    PayloadJson = "{}"
-                });
+                var res = await NetworkClient.Instance.SendRequestAsync(MsgType.GET_AUDIT_LOGS_REQ);
 
                 if (res == null || !res.Success)
                 {

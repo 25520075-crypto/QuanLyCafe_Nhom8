@@ -535,17 +535,29 @@ namespace CafeServer
                             if (!session.IsAdmin)
                                 return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin được xem nhật ký hủy món!");
 
-                            string sql = "SELECT TOP 10 LogId, ActionType, Description, CreatedAt FROM AuditLogs ORDER BY CreatedAt DESC";
+                            string sql = @"SELECT TOP 10
+                                                a.LogId,
+                                                a.ActionType,
+                                                N'Hóa đơn #' + CAST(a.BillId AS NVARCHAR(20)) + N' - ' +
+                                                ISNULL(p.ProductName, N'SP #' + CAST(a.ProductId AS NVARCHAR(20))) +
+                                                N' (SL: ' + CAST(a.DeletedQuantity AS NVARCHAR(20)) + N')' AS Description,
+                                                a.LogTime AS CreatedAt
+                                           FROM AuditLogs a
+                                           LEFT JOIN Products p ON a.ProductId = p.ProductId
+                                           ORDER BY a.LogTime DESC";
                             return Ok(req.Type, DatabaseHelper.ExecuteQuery(sql, null));
                         }
 
                     case MsgType.SHIFT_CLOSE_REQ:
                         {
-                            string msg = $"[CHỐT CA - {session.Username}] {data["OrderCount"]} đơn | Thu: {data["TotalRevenue"]:N0} VNĐ";
+                            int orderCount = data["OrderCount"]?.Value<int>() ?? 0;
+                            decimal totalRevenue = data["TotalRevenue"]?.Value<decimal>() ?? 0m;
+                            string who = string.IsNullOrWhiteSpace(session.Username) ? "Chưa đăng nhập" : session.Username;
+                            string msg = $"[CHỐT CA - {who}] {orderCount} đơn | Thu: {totalRevenue:N0} VNĐ";
                             await BroadcastAsync(new PacketMessage
                             {
                                 Type = MsgType.CHAT_MESSAGE,
-                                PayloadJson = JsonConvert.SerializeObject(new { Sender = "SYSTEM", Message = msg })
+                                PayloadJson = JsonConvert.SerializeObject(new { Text = msg })
                             });
                             return Ok(req.Type, new { Sent = true });
                         }
