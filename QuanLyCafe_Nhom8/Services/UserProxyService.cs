@@ -1,13 +1,13 @@
 using System;
 using System.Data;
 using Protocol;
-using QuanLyCafe_Nhom8.DAL;
+
 
 namespace QuanLyCafe_Nhom8.Services
 {
     public class UserProxyService
     {
-        private readonly UserDAL _localDal = new UserDAL();
+        
         public bool UseNetworkClient { get; set; } = false;
 
         public UserDTO Login(string username, string password)
