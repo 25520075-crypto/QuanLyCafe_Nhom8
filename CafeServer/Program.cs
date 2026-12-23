@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Configuration;
 using System.Drawing;
@@ -355,7 +355,7 @@ namespace CafeServer
 
                     case MsgType.ADD_CATEGORY_REQ:
                         if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền thêm danh mục!");
-                        bool catAdded = _menuDal.AddCategory(data["CategoryName"]?.ToString());
+                                                bool catAdded = _menuDal.AddCategory(data["CategoryName"]?.ToString());
                         if (catAdded) await BroadcastAsync(new PacketMessage { Type = MsgType.MENU_UPDATED });
                         return Ok(req.Type, new { Added = catAdded });
 
@@ -530,6 +530,26 @@ namespace CafeServer
                             return Ok(req.Type, _adapter.GetRevenueStats(from, to));
                         }
 
+                    case MsgType.GET_AUDIT_LOGS_REQ:
+                        {
+                            if (!session.IsAdmin)
+                                return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin được xem nhật ký hủy món!");
+
+                            string sql = "SELECT TOP 10 LogId, ActionType, Description, CreatedAt FROM AuditLogs ORDER BY CreatedAt DESC";
+                            return Ok(req.Type, DatabaseHelper.ExecuteQuery(sql, null));
+                        }
+
+                    case MsgType.SHIFT_CLOSE_REQ:
+                        {
+                            string msg = $"[CHỐT CA - {session.Username}] {data["OrderCount"]} đơn | Thu: {data["TotalRevenue"]:N0} VNĐ";
+                            await BroadcastAsync(new PacketMessage
+                            {
+                                Type = MsgType.CHAT_MESSAGE,
+                                PayloadJson = JsonConvert.SerializeObject(new { Sender = "SYSTEM", Message = msg })
+                            });
+                            return Ok(req.Type, new { Sent = true });
+                        }
+
                     default:
                         return Fail(MsgType.ERROR, "UNKNOWN_MSG", $"Không hỗ trợ gói tin {req.Type}");
                 }
@@ -644,3 +664,5 @@ namespace CafeServer
         }
     }
 }
+
+
