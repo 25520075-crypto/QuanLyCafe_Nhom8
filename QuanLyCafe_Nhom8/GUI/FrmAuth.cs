@@ -1273,7 +1273,12 @@ namespace QuanLyCafe_Nhom8.GUI
                 };
                 btnToggleActive.FlatAppearance.BorderSize = 0;
 
-                Action reloadGrid = () => dgvUsers.DataSource = _userDal.GetAllUsers();
+                Action reloadGrid = () =>
+                {
+                    dgvUsers.DataSource = _userDal.GetAllUsers();
+                    if (dgvUsers.Columns.Contains("UserId"))
+                        dgvUsers.Columns["UserId"].Visible = false;
+                };
                 reloadGrid();
 
                 // SỰ KIỆN XÓA NHÂN VIÊN ĐANG CHỌN
@@ -1285,7 +1290,7 @@ namespace QuanLyCafe_Nhom8.GUI
                         return;
                     }
 
-                    int userId = Convert.ToInt32(dgvUsers.CurrentRow.Cells["Mã NV"].Value);
+                    int userId = Convert.ToInt32(dgvUsers.CurrentRow.Cells["UserId"].Value);
                     string username = dgvUsers.CurrentRow.Cells["Tài khoản"].Value.ToString();
                     string fullName = dgvUsers.CurrentRow.Cells["Họ và tên"].Value.ToString();
 
@@ -1329,7 +1334,7 @@ namespace QuanLyCafe_Nhom8.GUI
                         return;
                     }
 
-                    int userId = Convert.ToInt32(dgvUsers.CurrentRow.Cells["Mã NV"].Value);
+                    int userId = Convert.ToInt32(dgvUsers.CurrentRow.Cells["UserId"].Value);
                     string username = dgvUsers.CurrentRow.Cells["Tài khoản"].Value.ToString();
                     bool isActive = Convert.ToBoolean(dgvUsers.CurrentRow.Cells["Đang hoạt động"].Value);
 

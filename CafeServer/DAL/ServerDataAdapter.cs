@@ -20,6 +20,7 @@ namespace CafeServer.DAL
             {
                 list.Add(new UserDTO
                 {
+                    UserId = Convert.ToInt32(r["UserId"]),
                     DisplayOrderId = Convert.ToInt32(r["Mã NV"]),
                     Username = r["Tài khoản"].ToString(),
                     FullName = r["Họ và tên"].ToString(),

@@ -345,12 +345,22 @@ namespace CafeServer
                         }
 
                     case MsgType.DELETE_USER_REQ:
-                        if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền xóa nhân viên!");
-                        return Ok(req.Type, new { Deleted = _userDal.DeleteUser(data["DisplayOrderId"].Value<int>()) });
+                        {
+                            if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền xóa nhân viên!");
+                            int userId = data["UserId"]?.Value<int>() ?? 0;
+                            if (userId <= 0)
+                                return Fail(req.Type, "INVALID_USER_ID", "Mã định danh UserId không hợp lệ!");
+                            return Ok(req.Type, new { Deleted = _userDal.DeleteUser(userId) });
+                        }
 
                     case MsgType.TOGGLE_USER_REQ:
-                        if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền khóa/mở tài khoản!");
-                        return Ok(req.Type, new { Toggled = _userDal.ToggleUserActiveStatus(data["DisplayOrderId"].Value<int>(), data["CurrentStatus"].Value<bool>()) });
+                        {
+                            if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền khóa/mở tài khoản!");
+                            int userId = data["UserId"]?.Value<int>() ?? 0;
+                            if (userId <= 0)
+                                return Fail(req.Type, "INVALID_USER_ID", "Mã định danh UserId không hợp lệ!");
+                            return Ok(req.Type, new { Toggled = _userDal.ToggleUserActiveStatus(userId, data["CurrentStatus"]?.Value<bool>() ?? false) });
+                        }
 
                     case MsgType.VERIFY_MANAGER_REQ:
                         {

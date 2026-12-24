@@ -87,11 +87,11 @@ namespace QuanLyCafe_Nhom8.DAL
             return null;
         }
 
-        // Tự động đánh lại Mã NV liên tục (1, 2, 3...) không bị nhảy cóc khi xóa
         public DataTable GetAllUsers()
         {
             string query = @"
-                SELECT ROW_NUMBER() OVER (ORDER BY UserId ASC) AS [Mã NV], 
+                SELECT UserId,
+                       ROW_NUMBER() OVER (ORDER BY UserId ASC) AS [Mã NV], 
                        Username AS [Tài khoản], 
                        FullName AS [Họ và tên], 
                        Role AS [Quyền hạn], 
@@ -149,39 +149,28 @@ namespace QuanLyCafe_Nhom8.DAL
             return DatabaseHelper.ExecuteNonQuery(query, prms) > 0;
         }
 
-        // Xóa nhân viên theo đúng thứ tự Mã NV hiển thị và tự động Reseed lại bộ đếm SQL
-        public bool DeleteUser(int displayOrderId)
+        // Xóa nhân viên theo khóa chính UserId (chặn xóa tài khoản admin gốc)
+        public bool DeleteUser(int userId)
         {
             string query = @"
-                WITH OrderedUsers AS (
-                    SELECT UserId, ROW_NUMBER() OVER (ORDER BY UserId ASC) AS RN
-                    FROM Users
-                )
                 DELETE FROM Users
-                WHERE UserId IN (SELECT UserId FROM OrderedUsers WHERE RN = @rn);
+                WHERE UserId = @userId AND LOWER(Username) <> 'admin'";
 
-                DECLARE @MaxId INT = ISNULL((SELECT MAX(UserId) FROM Users), 0);
-                DBCC CHECKIDENT ('Users', RESEED, @MaxId);";
-
-            SqlParameter[] prms = { new SqlParameter("@rn", displayOrderId) };
+            SqlParameter[] prms = { new SqlParameter("@userId", userId) };
             return DatabaseHelper.ExecuteNonQuery(query, prms) > 0;
         }
 
-        // Khóa / Mở khóa tài khoản theo đúng thứ tự Mã NV hiển thị
-        public bool ToggleUserActiveStatus(int displayOrderId, bool currentStatus)
+        // Khóa / Mở khóa tài khoản theo khóa chính UserId (chặn khóa tài khoản admin gốc)
+        public bool ToggleUserActiveStatus(int userId, bool currentStatus)
         {
             string query = @"
-                WITH OrderedUsers AS (
-                    SELECT UserId, ROW_NUMBER() OVER (ORDER BY UserId ASC) AS RN
-                    FROM Users
-                )
                 UPDATE Users
                 SET IsActive = @newStatus
-                WHERE UserId IN (SELECT UserId FROM OrderedUsers WHERE RN = @rn)";
+                WHERE UserId = @userId AND LOWER(Username) <> 'admin'";
 
             SqlParameter[] prms = {
                 new SqlParameter("@newStatus", !currentStatus),
-                new SqlParameter("@rn", displayOrderId)
+                new SqlParameter("@userId", userId)
             };
             return DatabaseHelper.ExecuteNonQuery(query, prms) > 0;
         }
