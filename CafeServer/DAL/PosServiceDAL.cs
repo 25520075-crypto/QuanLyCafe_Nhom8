@@ -79,28 +79,22 @@ namespace CafeServer.DAL
         public bool VerifyManagerAccount(string username, string password, out string managerFullName)
         {
             managerFullName = "";
+            if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
+                return false;
+
             string hash = ComputeSha256(password);
             string query = @"
                 SELECT FullName, Role 
                 FROM Users 
-                WHERE Username = @User AND (PasswordHash = @Hash OR PasswordHash = @Raw) AND IsActive = 1";
+                WHERE Username = @User AND PasswordHash = @Hash AND IsActive = 1";
             DataTable dt = DatabaseHelper.ExecuteQuery(query, new SqlParameter[]
             {
                 new SqlParameter("@User", username.Trim()),
-                new SqlParameter("@Hash", hash),
-                new SqlParameter("@Raw", password.Trim())
+                new SqlParameter("@Hash", hash)
             });
 
-            // Hỗ trợ tài khoản admin mặc định khi chạy demo
             if (dt.Rows.Count == 0)
-            {
-                if (username.Trim().Equals("admin", StringComparison.OrdinalIgnoreCase) && password == "admin123")
-                {
-                    managerFullName = "Duy Anh (Quản lý)";
-                    return true;
-                }
                 return false;
-            }
 
             string role = dt.Rows[0]["Role"].ToString();
             managerFullName = dt.Rows[0]["FullName"].ToString();
