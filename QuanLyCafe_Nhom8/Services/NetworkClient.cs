@@ -536,6 +536,208 @@ namespace QuanLyCafe_Nhom8.Services
             return user;
         }
 
+        // ==================== API NHÂN SỰ & QUÊN MẬT KHẨU (CHO FrmAuth) ====================
+
+        public async Task<DataTable> GetAllUsersAsync()
+        {
+            var res = await SendRequestAsync(MsgType.GET_USERS_REQ).ConfigureAwait(false);
+            var users = DeserializeOrThrow<List<UserDTO>>(res) ?? new List<UserDTO>();
+
+            DataTable dt = new DataTable();
+            dt.Columns.Add("UserId", typeof(int));
+            dt.Columns.Add("Mã NV", typeof(int));
+            dt.Columns.Add("Tài khoản", typeof(string));
+            dt.Columns.Add("Họ và tên", typeof(string));
+            dt.Columns.Add("Quyền hạn", typeof(string));
+            dt.Columns.Add("Gmail liên kết", typeof(string));
+            dt.Columns.Add("Đang hoạt động", typeof(bool));
+
+            foreach (var u in users)
+            {
+                dt.Rows.Add(
+                    u.UserId,
+                    u.DisplayOrderId,
+                    u.Username ?? "",
+                    u.FullName ?? "",
+                    u.Role ?? "",
+                    u.Email ?? "",
+                    u.IsActive);
+            }
+            return dt;
+        }
+
+        public async Task<bool> DeleteUserAsync(int userId)
+        {
+            var res = await SendRequestAsync(MsgType.DELETE_USER_REQ, new { UserId = userId }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Deleted"]?.Value<bool>() ?? false;
+        }
+
+        public async Task<bool> ToggleUserActiveStatusAsync(int userId, bool currentStatus)
+        {
+            var res = await SendRequestAsync(MsgType.TOGGLE_USER_REQ, new { UserId = userId, CurrentStatus = currentStatus }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Toggled"]?.Value<bool>() ?? false;
+        }
+
+        public async Task<bool> SendAdminCreateUserOtpAsync(string username, string email)
+        {
+            var res = await SendRequestAsync(
+                MsgType.ADMIN_SEND_CREATE_OTP_REQ,
+                new { Username = username, Email = email },
+                timeoutMs: 15000).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Sent"]?.Value<bool>() ?? true;
+        }
+
+        public async Task<bool> CreateUserByAdminAsync(string username, string password, string fullName, string role, string email, string otp)
+        {
+            var res = await SendRequestAsync(
+                MsgType.ADMIN_CREATE_USER_REQ,
+                new
+                {
+                    Username = username,
+                    Password = password,
+                    FullName = fullName,
+                    Role = role,
+                    Email = email,
+                    Otp = otp
+                }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Created"]?.Value<bool>() ?? false;
+        }
+
+        public async Task<bool> SendForgotOtpAsync(string email)
+        {
+            var res = await SendRequestAsync(
+                MsgType.FORGOT_SEND_OTP_REQ,
+                new { Email = email },
+                timeoutMs: 15000).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Sent"]?.Value<bool>() ?? true;
+        }
+
+        public async Task<bool> ResetPasswordByOtpAsync(string email, string otp, string newPassword)
+        {
+            var res = await SendRequestAsync(
+                MsgType.FORGOT_RESET_PASS_REQ,
+                new { Email = email, Otp = otp, NewPassword = newPassword }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Updated"]?.Value<bool>() ?? false;
+        }
+
+        // ==================== API THỰC ĐƠN & DANH MỤC (CHO FrmMenuManager) ====================
+
+        public async Task<DataTable> GetAllCategoriesAsync()
+        {
+            var res = await SendRequestAsync(MsgType.GET_CATEGORIES_REQ).ConfigureAwait(false);
+            var categories = DeserializeOrThrow<List<CategoryDTO>>(res) ?? new List<CategoryDTO>();
+
+            DataTable dt = new DataTable();
+            dt.Columns.Add("CategoryId", typeof(int));
+            dt.Columns.Add("CategoryName", typeof(string));
+
+            foreach (var c in categories)
+                dt.Rows.Add(c.CategoryId, c.CategoryName ?? "");
+            return dt;
+        }
+
+        public async Task<bool> AddCategoryAsync(string categoryName)
+        {
+            var res = await SendRequestAsync(MsgType.ADD_CATEGORY_REQ, new { CategoryName = categoryName }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Added"]?.Value<bool>() ?? false;
+        }
+
+        public async Task<DataTable> GetProductsForManagerAsync(int categoryId = 0, string keyword = "")
+        {
+            var res = await SendRequestAsync(
+                MsgType.GET_ALL_PRODUCTS_REQ,
+                new { CategoryId = categoryId, Keyword = keyword ?? "" }).ConfigureAwait(false);
+            var products = DeserializeOrThrow<List<ProductDTO>>(res) ?? new List<ProductDTO>();
+
+            DataTable dt = new DataTable();
+            dt.Columns.Add("STT", typeof(int));
+            dt.Columns.Add("ProductId", typeof(int));
+            dt.Columns.Add("CategoryId", typeof(int));
+            dt.Columns.Add("Tên món nước", typeof(string));
+            dt.Columns.Add("Danh mục", typeof(string));
+            dt.Columns.Add("Đơn giá (VNĐ)", typeof(decimal));
+            dt.Columns.Add("Đang bán", typeof(bool));
+            dt.Columns.Add("ImagePath", typeof(string));
+
+            foreach (var p in products)
+            {
+                dt.Rows.Add(
+                    p.STT,
+                    p.ProductId,
+                    p.CategoryId,
+                    p.ProductName ?? "",
+                    p.CategoryName ?? "",
+                    p.Price,
+                    p.IsActive,
+                    p.ImagePath ?? "");
+            }
+            return dt;
+        }
+
+        public async Task<bool> InsertProductAsync(int categoryId, string productName, decimal price, string imagePath, bool isActive)
+        {
+            var res = await SendRequestAsync(
+                MsgType.INSERT_PRODUCT_REQ,
+                new
+                {
+                    CategoryId = categoryId,
+                    ProductName = productName,
+                    Price = price,
+                    ImagePath = imagePath ?? "",
+                    IsActive = isActive
+                }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Inserted"]?.Value<bool>() ?? false;
+        }
+
+        public async Task<bool> UpdateProductAsync(int productId, int categoryId, string productName, decimal price, string imagePath, bool isActive)
+        {
+            var res = await SendRequestAsync(
+                MsgType.UPDATE_PRODUCT_REQ,
+                new
+                {
+                    ProductId = productId,
+                    CategoryId = categoryId,
+                    ProductName = productName,
+                    Price = price,
+                    ImagePath = imagePath ?? "",
+                    IsActive = isActive
+                }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Updated"]?.Value<bool>() ?? false;
+        }
+
+        public async Task<bool> ToggleProductStatusAsync(int productId, bool currentStatus)
+        {
+            var res = await SendRequestAsync(
+                MsgType.TOGGLE_PRODUCT_REQ,
+                new { ProductId = productId, CurrentStatus = currentStatus }).ConfigureAwait(false);
+            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            return JObject.Parse(res.PayloadJson)["Toggled"]?.Value<bool>() ?? false;
+        }
+
+        public async Task<(bool Deleted, bool InUse, string Message)> DeleteProductAsync(int productId)
+        {
+            var res = await SendRequestAsync(MsgType.DELETE_PRODUCT_REQ, new { ProductId = productId }).ConfigureAwait(false);
+            if (!res.Success && string.Equals(res.ErrorCode, "PRODUCT_IN_USE", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, true, res.Message ?? "");
+            }
+            if (!res.Success)
+            {
+                throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            }
+            bool deleted = JObject.Parse(res.PayloadJson)["Deleted"]?.Value<bool>() ?? false;
+            return (deleted, false, res.Message ?? "");
+        }
+
         // ==================== API POS & KDS (TƯƠNG THÍCH FrmMainPOS / FrmKDS) ====================
         // ==================== API ASYNC CHUẨN (KHỬ ĐƠ UI) ====================
 

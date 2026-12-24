@@ -75,10 +75,6 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="DAL\DatabaseHelper.cs" />
-    <Compile Include="DAL\MenuDAL.cs" />
-    <Compile Include="DAL\PosServiceDAL.cs" />
-    <Compile Include="DAL\UserDAL.cs" />
     <Compile Include="GUI\FrmAuth.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -111,8 +107,6 @@
     <Compile Include="Services\OfflineCacheService.cs" />
     <Compile Include="Services\OfflineOutboxService.cs" />
     <Compile Include="Services\SmartPaymentService.cs" />
-    <Compile Include="Services\UserProxyService.cs" />
-    <Compile Include="Services\MenuProxyService.cs" />
     <EmbeddedResource Include="GUI\FrmAuth.resx">
       <DependentUpon>FrmAuth.cs</DependentUpon>
     </EmbeddedResource>
