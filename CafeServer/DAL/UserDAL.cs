@@ -23,32 +23,6 @@ namespace CafeServer.DAL
                         ALTER TABLE dbo.Users ADD Email VARCHAR(100) NULL;
                     END";
                 DatabaseHelper.ExecuteNonQuery(sql);
-
-                string adminHash = AuthService.HashPassword("admin123");
-                string staffHash = AuthService.HashPassword("staff123");
-
-                string seedSql = @"
-                    IF NOT EXISTS (SELECT 1 FROM Users WHERE Username = 'admin')
-                    BEGIN
-                        INSERT INTO Users (Username, PasswordHash, FullName, Role, IsActive, Email)
-                        VALUES ('admin', @AdminHash, N'Quản lý Hệ thống', 'Admin', 1, 'admin@gmail.com');
-                    END
-                    ELSE
-                    BEGIN
-                        UPDATE Users SET Email = ISNULL(Email, 'admin@gmail.com') WHERE Username = 'admin';
-                    END
-
-                    IF NOT EXISTS (SELECT 1 FROM Users WHERE Username = 'thungan1')
-                    BEGIN
-                        INSERT INTO Users (Username, PasswordHash, FullName, Role, IsActive, Email)
-                        VALUES ('thungan1', @StaffHash, N'Thu ngân Ca Sáng', 'Staff', 1, 'thungan1@gmail.com');
-                    END";
-
-                DatabaseHelper.ExecuteNonQuery(seedSql, new SqlParameter[]
-                {
-                    new SqlParameter("@AdminHash", adminHash),
-                    new SqlParameter("@StaffHash", staffHash)
-                });
             }
             catch
             {
@@ -58,16 +32,18 @@ namespace CafeServer.DAL
 
         public UserDTO CheckLogin(string username, string plainPassword)
         {
+            if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(plainPassword))
+                return null;
+
             string hash = AuthService.HashPassword(plainPassword);
             string query = @"
                 SELECT UserId, Username, FullName, Role, IsActive, Email 
                 FROM Users 
-                WHERE Username = @u AND (PasswordHash = @hash OR PasswordHash = @raw) AND IsActive = 1";
+                WHERE Username = @u AND PasswordHash = @hash AND IsActive = 1";
 
             SqlParameter[] prms = {
                 new SqlParameter("@u", username.Trim()),
-                new SqlParameter("@hash", hash),
-                new SqlParameter("@raw", plainPassword.Trim())
+                new SqlParameter("@hash", hash)
             };
 
             DataTable dt = DatabaseHelper.ExecuteQuery(query, prms);

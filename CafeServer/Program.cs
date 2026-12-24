@@ -247,6 +247,15 @@ namespace CafeServer
             {
                 JObject data = string.IsNullOrWhiteSpace(req.PayloadJson) ? new JObject() : JObject.Parse(req.PayloadJson);
 
+                bool isPublicRequest = req.Type == MsgType.PING
+                                    || req.Type == MsgType.LOGIN_REQ
+                                    || req.Type == MsgType.FORGOT_SEND_OTP_REQ
+                                    || req.Type == MsgType.FORGOT_RESET_PASS_REQ;
+                if (!isPublicRequest && string.IsNullOrWhiteSpace(session.Username))
+                {
+                    return Fail(MsgType.AUTH_REQUIRED, "AUTH_REQUIRED", "Phiên làm việc chưa đăng nhập! Vui lòng đăng nhập lại.");
+                }
+
                 switch (req.Type)
                 {
                     case MsgType.CHAT_MESSAGE:

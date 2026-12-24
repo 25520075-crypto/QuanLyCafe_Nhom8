@@ -29,6 +29,9 @@ namespace QuanLyCafe_Nhom8.Services
         private volatile Stream _stream;
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _connectLock = new SemaphoreSlim(1, 1);
+        private readonly object _authLock = new object();
+        private string _sessionUsername;
+        private string _sessionPassword;
         private readonly ConcurrentDictionary<string, TaskCompletionSource<PacketMessage>> _pendingRequests =
             new ConcurrentDictionary<string, TaskCompletionSource<PacketMessage>>();
 
@@ -182,6 +185,11 @@ namespace QuanLyCafe_Nhom8.Services
         {
             if (IsConnected) return true;
 
+            bool newlyConnected = false;
+            string connectedStatusMsg = null;
+            TcpClient connectedClient = null;
+            Stream connectedStream = null;
+
             await _connectLock.WaitAsync().ConfigureAwait(false);
             TcpClient newClient = null;
             Stream newStream = null;
@@ -265,13 +273,13 @@ namespace QuanLyCafe_Nhom8.Services
                 }
 
                 string modeLabel = UseTls ? "TLS 1.2" : "Plaintext";
-                OnConnectionStateChanged?.Invoke(true, $"Đã kết nối TCP/{modeLabel} ({ServerHost}:{ServerPort})");
+                connectedStatusMsg = $"Đã kết nối TCP/{modeLabel} ({ServerHost}:{ServerPort})";
 
                 var token = _cts?.Token ?? CancellationToken.None;
-                var connectedClient = newClient;
-                var connectedStream = newStream;
+                connectedClient = newClient;
+                connectedStream = newStream;
                 _ = Task.Run(() => ReceiveLoopAsync(connectedClient, connectedStream, token));
-                return true;
+                newlyConnected = true;
             }
             catch (Exception ex)
             {
@@ -284,6 +292,42 @@ namespace QuanLyCafe_Nhom8.Services
             {
                 _connectLock.Release();
             }
+
+            if (newlyConnected)
+            {
+                string savedUser;
+                string savedPass;
+                lock (_authLock)
+                {
+                    savedUser = _sessionUsername;
+                    savedPass = _sessionPassword;
+                }
+
+                if (!string.IsNullOrWhiteSpace(savedUser) && savedPass != null)
+                {
+                    try
+                    {
+                        var reAuthRes = await SendRequestDirectAsync(
+                            MsgType.LOGIN_REQ,
+                            new { Username = savedUser, Password = savedPass }).ConfigureAwait(false);
+                        if (reAuthRes == null || !reAuthRes.Success)
+                        {
+                            AbortConnectionIfCurrent(connectedClient, connectedStream, "Xác thực lại phiên sau reconnect thất bại.");
+                            return false;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AbortConnectionIfCurrent(connectedClient, connectedStream, $"Lỗi xác thực lại phiên sau reconnect: {ex.Message}");
+                        return false;
+                    }
+                }
+
+                OnConnectionStateChanged?.Invoke(true, connectedStatusMsg);
+                return true;
+            }
+
+            return IsConnected;
         }
 
         private void FailAllPendingRequests(string message)
@@ -438,6 +482,11 @@ namespace QuanLyCafe_Nhom8.Services
             if (!await EnsureConnectedAsync().ConfigureAwait(false))
                 throw new Exception($"Không kết nối được tới CafeServer ({ServerHost}:{ServerPort}).");
 
+            return await SendRequestDirectAsync(type, payload, timeoutMs).ConfigureAwait(false);
+        }
+
+        private async Task<PacketMessage> SendRequestDirectAsync(MsgType type, object payload = null, int timeoutMs = 8000)
+        {
             var req = new PacketMessage
             {
                 RequestId = Guid.NewGuid().ToString("N"),
@@ -475,7 +524,16 @@ namespace QuanLyCafe_Nhom8.Services
         {
             var res = await SendRequestAsync(MsgType.LOGIN_REQ, new { Username = username, Password = password }).ConfigureAwait(false);
             if (!res.Success) return null;
-            return JsonConvert.DeserializeObject<UserDTO>(res.PayloadJson);
+            var user = JsonConvert.DeserializeObject<UserDTO>(res.PayloadJson);
+            if (user != null)
+            {
+                lock (_authLock)
+                {
+                    _sessionUsername = username;
+                    _sessionPassword = password;
+                }
+            }
+            return user;
         }
 
         // ==================== API POS & KDS (TƯƠNG THÍCH FrmMainPOS / FrmKDS) ====================
