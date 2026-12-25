@@ -6,7 +6,6 @@ using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using QuanLyCafe_Nhom8.DAL;
 using Protocol;
 using QuanLyCafe_Nhom8.Services;
 
@@ -14,12 +13,8 @@ namespace QuanLyCafe_Nhom8.GUI
 {
     public class FrmAuth : Form
     {
-        private readonly UserProxyService _userProxy = new UserProxyService();
-        private readonly UserDAL _userDal = new UserDAL();
-        // Trạng thái OTP Quên mật khẩu
-        private string _forgotOtp = "";
+        // Trạng thái email đang khôi phục mật khẩu (OTP được sinh và xác thực trên CafeServer)
         private string _forgotEmail = "";
-        private DateTime _forgotOtpExpiry;
 
         // Các Panel 3D chống nháy (Double-Buffered)
         private BufferedPanel pnlLeft3DStage;
@@ -1137,9 +1132,7 @@ namespace QuanLyCafe_Nhom8.GUI
         // Cửa sổ dành riêng cho Admin: Cấp tài khoản mới, Xóa nhân viên & Khóa/Mở khóa
         private void ShowAdminUserManagementDialog(Form parentForm)
         {
-            string pendingOtp = "";
             string pendingEmail = "";
-            DateTime pendingExpiry = DateTime.MinValue;
 
             using (Form frmAdmin = new Form())
             {
@@ -1273,16 +1266,24 @@ namespace QuanLyCafe_Nhom8.GUI
                 };
                 btnToggleActive.FlatAppearance.BorderSize = 0;
 
-                Action reloadGrid = () =>
+                Func<Task> reloadGridAsync = async () =>
                 {
-                    dgvUsers.DataSource = _userDal.GetAllUsers();
-                    if (dgvUsers.Columns.Contains("UserId"))
-                        dgvUsers.Columns["UserId"].Visible = false;
+                    try
+                    {
+                        dgvUsers.DataSource = await NetworkClient.Instance.GetAllUsersAsync();
+                        if (dgvUsers.Columns.Contains("UserId"))
+                            dgvUsers.Columns["UserId"].Visible = false;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!frmAdmin.IsDisposed)
+                            MessageBox.Show("Không thể tải danh sách nhân sự từ Server:\n" + ex.Message, "Lỗi kết nối", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
                 };
-                reloadGrid();
+                frmAdmin.Load += async (s, e) => await reloadGridAsync();
 
                 // SỰ KIỆN XÓA NHÂN VIÊN ĐANG CHỌN
-                btnDeleteStaff.Click += (s, e) =>
+                btnDeleteStaff.Click += async (s, e) =>
                 {
                     if (dgvUsers.CurrentRow == null)
                     {
@@ -1310,23 +1311,32 @@ namespace QuanLyCafe_Nhom8.GUI
 
                     if (confirm == DialogResult.Yes)
                     {
+                        btnDeleteStaff.Enabled = false;
                         try
                         {
-                            if (_userDal.DeleteUser(userId))
+                            if (await NetworkClient.Instance.DeleteUserAsync(userId))
                             {
                                 MessageBox.Show($"Đã xóa nhân viên [{fullName} - {username}] khỏi hệ thống!", "Đã xóa", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                                reloadGrid();
+                                await reloadGridAsync();
+                            }
+                            else
+                            {
+                                MessageBox.Show($"Không thể xóa nhân viên [{username}].", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                             }
                         }
                         catch (Exception ex)
                         {
-                            MessageBox.Show("Lỗi khi xóa nhân viên: " + ex.Message, "Lỗi SQL", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            MessageBox.Show("Lỗi khi xóa nhân viên: " + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                        finally
+                        {
+                            if (!frmAdmin.IsDisposed) btnDeleteStaff.Enabled = true;
                         }
                     }
                 };
 
                 // SỰ KIỆN KHÓA / MỞ KHÓA TÀI KHOẢN TẠM THỜI
-                btnToggleActive.Click += (s, e) =>
+                btnToggleActive.Click += async (s, e) =>
                 {
                     if (dgvUsers.CurrentRow == null)
                     {
@@ -1345,16 +1355,32 @@ namespace QuanLyCafe_Nhom8.GUI
                         return;
                     }
 
-                    if (_userDal.ToggleUserActiveStatus(userId, isActive))
+                    btnToggleActive.Enabled = false;
+                    try
                     {
-                        string statusText = !isActive ? "MỞ KHÓA (Hoạt động trở lại)" : "KHÓA (Ngừng truy cập)";
-                        MessageBox.Show($"Đã chuyển trạng thái tài khoản [{username}] sang: {statusText}!", "Cập nhật thành công", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                        reloadGrid();
+                        if (await NetworkClient.Instance.ToggleUserActiveStatusAsync(userId, isActive))
+                        {
+                            string statusText = !isActive ? "MỞ KHÓA (Hoạt động trở lại)" : "KHÓA (Ngừng truy cập)";
+                            MessageBox.Show($"Đã chuyển trạng thái tài khoản [{username}] sang: {statusText}!", "Cập nhật thành công", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            await reloadGridAsync();
+                        }
+                        else
+                        {
+                            MessageBox.Show($"Không thể cập nhật trạng thái tài khoản [{username}].", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show("Lỗi khi cập nhật trạng thái tài khoản: " + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    finally
+                    {
+                        if (!frmAdmin.IsDisposed) btnToggleActive.Enabled = true;
                     }
                 };
 
-                // SỰ KIỆN GỬI OTP TẠO MỚI
-                btnSendVerifyOtp.Click += (s, e) =>
+                // SỰ KIỆN GỬI OTP TẠO MỚI (OTP được sinh và gửi từ CafeServer)
+                btnSendVerifyOtp.Click += async (s, e) =>
                 {
                     string u = txtU.Text.Trim();
                     string em = txtMail.Text.Trim();
@@ -1372,61 +1398,85 @@ namespace QuanLyCafe_Nhom8.GUI
                         return;
                     }
 
-                    if (_userDal.IsUsernameOrEmailExist(u, em))
+                    btnSendVerifyOtp.Enabled = false;
+                    try
                     {
-                        MessageBox.Show("Tên đăng nhập hoặc địa chỉ Gmail này đã tồn tại!", "Trùng dữ liệu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        return;
-                    }
-
-                    pendingOtp = AuthService.GenerateOTP();
-                    pendingEmail = em;
-                    pendingExpiry = DateTime.Now.AddMinutes(5);
-
-                    if (AuthService.SendOtpEmail(em, pendingOtp, $"Xác thực liên kết tài khoản mới [{u}]", out string err))
-                    {
-                        if (!string.IsNullOrEmpty(err))
-                            MessageBox.Show(err, "Thông tin OTP", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                        else
+                        if (await NetworkClient.Instance.SendAdminCreateUserOtpAsync(u, em))
+                        {
+                            pendingEmail = em;
                             MessageBox.Show($"Đã gửi mã OTP gồm 6 chữ số tới Gmail [{em}]!\nHãy nhập mã OTP để hoàn tất tạo tài khoản.", "Đã gửi OTP", MessageBoxButtons.OK, MessageBoxIcon.Information);
-
-                        txtVerifyOtp.Enabled = true;
-                        btnCreateAccount.Enabled = true;
-                        txtVerifyOtp.Focus();
+                            txtVerifyOtp.Enabled = true;
+                            btnCreateAccount.Enabled = true;
+                            txtVerifyOtp.Focus();
+                        }
+                        else
+                        {
+                            MessageBox.Show("Không thể gửi mã OTP. Vui lòng thử lại!", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        MessageBox.Show("Lỗi khi gửi mail OTP:\n" + err, "Lỗi SMTP Gmail", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        MessageBox.Show("Lỗi khi gửi mail OTP:\n" + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    finally
+                    {
+                        if (!frmAdmin.IsDisposed) btnSendVerifyOtp.Enabled = true;
                     }
                 };
 
-                // SỰ KIỆN XÁC NHẬN OTP & LƯU TÀI KHOẢN MỚI
-                btnCreateAccount.Click += (s, e) =>
+                // SỰ KIỆN XÁC NHẬN OTP & LƯU TÀI KHOẢN MỚI (Xác thực OTP trên CafeServer)
+                btnCreateAccount.Click += async (s, e) =>
                 {
-                    if (DateTime.Now > pendingExpiry)
+                    string inputOtp = txtVerifyOtp.Text.Trim();
+                    string currentEmail = txtMail.Text.Trim();
+
+                    if (string.IsNullOrEmpty(pendingEmail) || !currentEmail.Equals(pendingEmail, StringComparison.OrdinalIgnoreCase))
                     {
-                        MessageBox.Show("Mã OTP đã hết hạn (quá 5 phút)! Vui lòng bấm Gửi OTP lại.", "Hết hạn", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show("Gmail đã bị thay đổi hoặc chưa yêu cầu OTP! Vui lòng bấm Gửi OTP lại.", "Cảnh báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
 
-                    if (txtVerifyOtp.Text.Trim() != pendingOtp || txtMail.Text.Trim() != pendingEmail)
+                    if (string.IsNullOrEmpty(inputOtp))
                     {
-                        MessageBox.Show("Mã OTP không chính xác hoặc Gmail đã bị thay đổi!", "Sai OTP", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        MessageBox.Show("Vui lòng nhập mã OTP gồm 6 chữ số đã nhận trong Gmail!", "Thiếu OTP", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        txtVerifyOtp.Focus();
                         return;
                     }
 
                     string role = cboRole.SelectedItem.ToString();
-                    if (_userDal.CreateAccountByAdmin(txtU.Text, txtPass.Text, txtFn.Text, role, pendingEmail))
+                    string username = txtU.Text.Trim();
+                    string password = txtPass.Text.Trim();
+                    string fullName = txtFn.Text.Trim();
+
+                    btnCreateAccount.Enabled = false;
+                    bool created = false;
+                    try
                     {
-                        MessageBox.Show($"Đã tạo thành công tài khoản [{txtU.Text.Trim()}] với quyền [{role}]!", "Hoàn tất", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                        txtU.Clear();
-                        txtFn.Clear();
-                        txtPass.Clear();
-                        txtMail.Clear();
-                        txtVerifyOtp.Clear();
-                        txtVerifyOtp.Enabled = false;
-                        btnCreateAccount.Enabled = false;
-                        pendingOtp = "";
-                        reloadGrid();
+                        if (await NetworkClient.Instance.CreateUserByAdminAsync(username, password, fullName, role, pendingEmail, inputOtp))
+                        {
+                            created = true;
+                            MessageBox.Show($"Đã tạo thành công tài khoản [{username}] với quyền [{role}]!", "Hoàn tất", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            txtU.Clear();
+                            txtFn.Clear();
+                            txtPass.Clear();
+                            txtMail.Clear();
+                            txtVerifyOtp.Clear();
+                            txtVerifyOtp.Enabled = false;
+                            pendingEmail = "";
+                            await reloadGridAsync();
+                        }
+                        else
+                        {
+                            MessageBox.Show("Không thể tạo tài khoản. Vui lòng kiểm tra lại!", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show("Lỗi khi tạo tài khoản:\n" + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    finally
+                    {
+                        if (!frmAdmin.IsDisposed && !created) btnCreateAccount.Enabled = true;
                     }
                 };
 
@@ -1447,7 +1497,7 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
-        private void BtnSendForgotOtp_Click(object sender, EventArgs e)
+        private async void BtnSendForgotOtp_Click(object sender, EventArgs e)
         {
             string email = txtForgotEmail.Text.Trim();
             if (string.IsNullOrEmpty(email))
@@ -1456,24 +1506,16 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
+            btnSendOtp3D.Enabled = false;
+            btnSendOtp3D.Invalidate();
             try
             {
-                if (!_userDal.CheckEmailExist(email))
+                // Đảm bảo NetworkClient đã khởi động ngay cả khi chưa đăng nhập
+                NetworkClient.Instance.Start();
+                if (await NetworkClient.Instance.SendForgotOtpAsync(email))
                 {
-                    MessageBox.Show("Gmail này chưa được liên kết với tài khoản nào trong hệ thống!", "Không tìm thấy", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-
-                _forgotOtp = AuthService.GenerateOTP();
-                _forgotEmail = email;
-                _forgotOtpExpiry = DateTime.Now.AddMinutes(5);
-
-                if (AuthService.SendOtpEmail(email, _forgotOtp, "Khôi phục mật khẩu", out string err))
-                {
-                    if (!string.IsNullOrEmpty(err))
-                        MessageBox.Show(err, "Thông tin OTP", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    else
-                        MessageBox.Show("Đã gửi mã OTP gồm 6 chữ số tới Gmail của bạn! Vui lòng kiểm tra hộp thư.", "Thành công", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    _forgotEmail = email;
+                    MessageBox.Show("Đã gửi mã OTP gồm 6 chữ số tới Gmail của bạn! Vui lòng kiểm tra hộp thư.", "Thành công", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
                     txtOtpCode.Enabled = true;
                     txtNewPass.Enabled = true;
@@ -1483,29 +1525,46 @@ namespace QuanLyCafe_Nhom8.GUI
                 }
                 else
                 {
-                    MessageBox.Show("Không thể gửi email:\n" + err, "Lỗi SMTP", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("Không thể gửi mã OTP. Vui lòng thử lại!", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Lỗi: " + ex.Message, "Lỗi", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Không thể gửi OTP:\n" + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (!this.IsDisposed)
+                {
+                    btnSendOtp3D.Enabled = true;
+                    btnSendOtp3D.Invalidate();
+                }
             }
         }
 
-        private void BtnConfirmReset_Click(object sender, EventArgs e)
+        private async void BtnConfirmReset_Click(object sender, EventArgs e)
         {
             string inputOtp = txtOtpCode.Text.Trim();
             string newPass = txtNewPass.Text.Trim();
+            string currentEmail = txtForgotEmail.Text.Trim();
+            string email = string.IsNullOrEmpty(_forgotEmail) ? currentEmail : _forgotEmail;
 
-            if (DateTime.Now > _forgotOtpExpiry)
+            if (string.IsNullOrEmpty(email))
             {
-                MessageBox.Show("Mã OTP đã hết hạn (quá 5 phút)! Vui lòng bấm gửi lại.", "Hết hạn", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Vui lòng nhập Gmail và gửi mã OTP trước!", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
-            if (inputOtp != _forgotOtp)
+            if (!string.IsNullOrEmpty(_forgotEmail) && !currentEmail.Equals(_forgotEmail, StringComparison.OrdinalIgnoreCase))
             {
-                MessageBox.Show("Mã OTP không chính xác! Vui lòng kiểm tra lại.", "Sai OTP", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Gmail đã bị thay đổi! Vui lòng bấm Gửi OTP lại cho Gmail mới.", "Cảnh báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(inputOtp))
+            {
+                MessageBox.Show("Vui lòng nhập mã OTP gồm 6 chữ số!", "Thiếu OTP", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtOtpCode.Focus();
                 return;
             }
 
@@ -1515,13 +1574,38 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
-            if (_userDal.UpdatePasswordByEmail(_forgotEmail, newPass))
+            btnConfirmReset3D.Enabled = false;
+            btnConfirmReset3D.Invalidate();
+            bool succeeded = false;
+            try
             {
-                MessageBox.Show("Đổi mật khẩu thành công! Mời bạn đăng nhập lại.", "Hoàn tất", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                _forgotOtp = "";
-                txtOtpCode.Clear();
-                txtNewPass.Clear();
-                ShowCard(pnlLoginCard);
+                if (await NetworkClient.Instance.ResetPasswordByOtpAsync(email, inputOtp, newPass))
+                {
+                    succeeded = true;
+                    MessageBox.Show("Đổi mật khẩu thành công! Mời bạn đăng nhập lại.", "Hoàn tất", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    _forgotEmail = "";
+                    txtOtpCode.Clear();
+                    txtNewPass.Clear();
+                    txtOtpCode.Enabled = false;
+                    txtNewPass.Enabled = false;
+                    ShowCard(pnlLoginCard);
+                }
+                else
+                {
+                    MessageBox.Show("Không thể cập nhật mật khẩu. Vui lòng thử lại!", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Lỗi khi đặt lại mật khẩu:\n" + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (!this.IsDisposed && !succeeded)
+                {
+                    btnConfirmReset3D.Enabled = true;
+                    btnConfirmReset3D.Invalidate();
+                }
             }
         }
 
