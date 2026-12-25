@@ -520,7 +520,7 @@ namespace CafeServer.DAL
             }
         }
 
-        // Lấy danh sách món đã được bấm 'Gửi pha chế' để hiển thị trên màn hình KDS
+        // Khách có thể trả tiền trước. Món chỉ rời KDS khi đã pha xong hoặc bị hủy.
         public DataTable GetPendingKitchenItems()
         {
             string query = @"
@@ -530,7 +530,7 @@ namespace CafeServer.DAL
                 INNER JOIN Bills b ON bd.BillId = b.BillId
                 INNER JOIN Tables t ON b.TableId = t.TableId
                 INNER JOIN Products p ON bd.ProductId = p.ProductId
-                WHERE b.Status = 0 AND bd.KitchenStatus = N'Chờ pha chế'
+                WHERE bd.KitchenStatus = N'Chờ pha chế'
                 ORDER BY bd.BillDetailId ASC";
             return DatabaseHelper.ExecuteQuery(query);
         }
