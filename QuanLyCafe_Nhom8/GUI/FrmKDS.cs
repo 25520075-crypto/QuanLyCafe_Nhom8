@@ -173,7 +173,7 @@ namespace QuanLyCafe_Nhom8.GUI
                     var noteCol = dgvPending.Columns["Ghi chú"];
                     noteCol.HeaderText = "Ghi chú";
                     noteCol.DefaultCellStyle.ForeColor = Color.FromArgb(198, 40, 40);
-                    noteCol.DefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Italic);
+                    dgvPending.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
                     noteCol.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
                 }
 

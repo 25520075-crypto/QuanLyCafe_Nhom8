@@ -27,7 +27,7 @@ namespace CafeServer
         public Stream Stream { get; set; }
         public SemaphoreSlim SendLock { get; } = new SemaphoreSlim(1, 1);
         public string Username { get; set; } = "";
-        public string Role { get; set; } = "";
+        public string Role { get; set; } = ""; // "Admin" hoặc "Staff"
         public bool IsAdmin => Role.Equals("Admin", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -40,10 +40,10 @@ namespace CafeServer
         private static bool _tlsEnabled = false;
         private static X509Certificate2 _serverCertificate = null;
 
-        private static readonly UserDAL _userDal = new UserDAL();
-        private static readonly MenuDAL _menuDal = new MenuDAL();
-        private static readonly PosServiceDAL _posDal = new PosServiceDAL();
-        private static readonly ServerDataAdapter _adapter = new ServerDataAdapter();
+        private static UserDAL _userDal;
+        private static MenuDAL _menuDal;
+        private static PosServiceDAL _posDal;
+        private static ServerDataAdapter _adapter;
 
         static void Main(string[] args)
         {
@@ -53,16 +53,37 @@ namespace CafeServer
             Console.WriteLine("   COFFEE FEFA TCP/UDP SERVER - NHÓM 8 (UIT)     ");
             Console.WriteLine("=================================================");
 
-            try
+            // Kiểm tra kết nối SQL Server ngay khi khởi động (sau khi đã hiển thị banner)
+            Console.WriteLine("[SQL] Đang kiểm tra kết nối SQL Server...");
+            if (DatabaseHelper.EnsureWorkingConnection(out string sqlSource, out string sqlErr))
             {
-                var tables = _posDal.GetAllTables();
-                Console.WriteLine($"[SQL] Kết nối CSDL CAFE thành công ({tables.Count} bàn/kênh).");
+                Console.WriteLine($"[SQL] Đã chọn SQL Server instance: {sqlSource}");
+                try
+                {
+                    _userDal = new UserDAL();
+                    _menuDal = new MenuDAL();
+                    _posDal = new PosServiceDAL();
+                    _adapter = new ServerDataAdapter(_userDal, _menuDal, _posDal);
+
+                    var tables = _posDal.GetAllTables();
+                    Console.WriteLine($"[SQL] Kết nối CSDL CAFE thành công ({tables.Count} bàn/kênh).");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[SQL ERROR] Không kết nối được SQL Server: {ex.Message}");
+                }
             }
-            catch (Exception ex)
+            else
             {
-                Console.WriteLine($"[SQL ERROR] Không kết nối được SQL Server: {ex.Message}");
+                Console.WriteLine($"[SQL ERROR] Không kết nối được SQL Server: {sqlErr}");
+                Console.WriteLine("[SQL HINT] Vui lòng kiểm tra dịch vụ SQL Server (MSSQLSERVER) hoặc khóa 'CafeDbConnection' trong CafeServer.exe.config.");
+                _userDal = new UserDAL();
+                _menuDal = new MenuDAL();
+                _posDal = new PosServiceDAL();
+                _adapter = new ServerDataAdapter(_userDal, _menuDal, _posDal);
             }
 
+            // Khởi tạo cấu hình TLS/SSL cho kênh TCP 9000 từ biến môi trường (xem DOCS_ENV_SETUP.md)
             if (!InitializeTlsFromEnvironment())
             {
                 Console.WriteLine("[TLS ERROR] Khởi động bị dừng để tránh hạ cấp xuống kết nối không mã hóa.");
@@ -70,10 +91,28 @@ namespace CafeServer
                 return;
             }
 
+            // Chạy UDP Discovery Responder nền
             Task.Run(() => RunUdpDiscoveryAsync());
 
+            // Chạy TCP Server đa luồng
             TcpListener listener = new TcpListener(IPAddress.Any, FramingHelper.DefaultTcpPort);
-            listener.Start();
+            try
+            {
+                listener.Start();
+            }
+            catch (SocketException ex)
+            {
+                Console.WriteLine($"[TCP ERROR] Không thể mở cổng {FramingHelper.DefaultTcpPort}: {ex.Message}");
+                Console.WriteLine("[TCP HINT] Có thể một tiến trình CafeServer khác hoặc ứng dụng khác đang chiếm cổng này.");
+                if (!Console.IsInputRedirected && Environment.UserInteractive)
+                {
+                    Console.WriteLine("Nhấn phím bất kỳ để thoát...");
+                    Console.ReadKey(true);
+                }
+                Environment.ExitCode = 1;
+                return;
+            }
+
             Console.WriteLine($"[TCP] Đang lắng nghe tại cổng {FramingHelper.DefaultTcpPort} (TLS: {(_tlsEnabled ? "BẬT - TLS 1.2" : "TẮT - Plaintext")})...");
             Console.WriteLine($"[UDP] Discovery đang lắng nghe tại cổng {FramingHelper.DefaultUdpPort}...\n");
 
@@ -86,7 +125,18 @@ namespace CafeServer
 
         private static async Task RunUdpDiscoveryAsync()
         {
-            using (UdpClient udp = new UdpClient(FramingHelper.DefaultUdpPort))
+            UdpClient udp = null;
+            try
+            {
+                udp = new UdpClient(FramingHelper.DefaultUdpPort);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[UDP WARN] Không thể mở cổng Discovery {FramingHelper.DefaultUdpPort}: {ex.Message}");
+                return;
+            }
+
+            using (udp)
             {
                 while (true)
                 {
@@ -243,6 +293,15 @@ namespace CafeServer
             {
                 JObject data = string.IsNullOrWhiteSpace(req.PayloadJson) ? new JObject() : JObject.Parse(req.PayloadJson);
 
+                bool isPublicRequest = req.Type == MsgType.PING
+                                    || req.Type == MsgType.LOGIN_REQ
+                                    || req.Type == MsgType.FORGOT_SEND_OTP_REQ
+                                    || req.Type == MsgType.FORGOT_RESET_PASS_REQ;
+                if (!isPublicRequest && string.IsNullOrWhiteSpace(session.Username))
+                {
+                    return Fail(MsgType.AUTH_REQUIRED, "AUTH_REQUIRED", "Phiên làm việc chưa đăng nhập! Vui lòng đăng nhập lại.");
+                }
+
                 switch (req.Type)
                 {
                     case MsgType.CHAT_MESSAGE:
@@ -252,6 +311,7 @@ namespace CafeServer
                     case MsgType.PING:
                         return new PacketMessage { Type = MsgType.PONG };
 
+                    // ================= AUTH & USER =================
                     case MsgType.LOGIN_REQ:
                         {
                             string u = data["Username"]?.ToString() ?? "";
@@ -331,12 +391,22 @@ namespace CafeServer
                         }
 
                     case MsgType.DELETE_USER_REQ:
-                        if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền xóa nhân viên!");
-                        return Ok(req.Type, new { Deleted = _userDal.DeleteUser(data["DisplayOrderId"].Value<int>()) });
+                        {
+                            if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền xóa nhân viên!");
+                            int userId = data["UserId"]?.Value<int>() ?? 0;
+                            if (userId <= 0)
+                                return Fail(req.Type, "INVALID_USER_ID", "Mã định danh UserId không hợp lệ!");
+                            return Ok(req.Type, new { Deleted = _userDal.DeleteUser(userId) });
+                        }
 
                     case MsgType.TOGGLE_USER_REQ:
-                        if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền khóa/mở tài khoản!");
-                        return Ok(req.Type, new { Toggled = _userDal.ToggleUserActiveStatus(data["DisplayOrderId"].Value<int>(), data["CurrentStatus"].Value<bool>()) });
+                        {
+                            if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền khóa/mở tài khoản!");
+                            int userId = data["UserId"]?.Value<int>() ?? 0;
+                            if (userId <= 0)
+                                return Fail(req.Type, "INVALID_USER_ID", "Mã định danh UserId không hợp lệ!");
+                            return Ok(req.Type, new { Toggled = _userDal.ToggleUserActiveStatus(userId, data["CurrentStatus"]?.Value<bool>() ?? false) });
+                        }
 
                     case MsgType.VERIFY_MANAGER_REQ:
                         {
@@ -344,12 +414,13 @@ namespace CafeServer
                             return Ok(req.Type, new ManagerVerifyResponseDTO { IsApproved = approved, ManagerFullName = managerName });
                         }
 
+                    // ================= MENU & CATEGORY =================
                     case MsgType.GET_CATEGORIES_REQ:
                         return Ok(req.Type, _adapter.GetAllCategoriesDto());
 
                     case MsgType.ADD_CATEGORY_REQ:
                         if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin có quyền thêm danh mục!");
-                        bool catAdded = _menuDal.AddCategory(data["CategoryName"]?.ToString());
+                                                bool catAdded = _menuDal.AddCategory(data["CategoryName"]?.ToString());
                         if (catAdded) await BroadcastAsync(new PacketMessage { Type = MsgType.MENU_UPDATED });
                         return Ok(req.Type, new { Added = catAdded });
 
@@ -402,6 +473,7 @@ namespace CafeServer
                             return Ok(req.Type, new { Deleted = deletedProd });
                         }
 
+                    // ================= POS, BÀN, ORDER & THANH TOÁN =================
                     case MsgType.GET_TABLES_REQ:
                         return Ok(req.Type, _posDal.GetAllTables());
 
@@ -410,14 +482,12 @@ namespace CafeServer
 
                     case MsgType.ADD_ITEM_REQ:
                         {
-                            if (data["TableId"] == null || data["ProductId"] == null || data["Quantity"] == null)
-                                return Fail(req.Type, "INVALID_PAYLOAD", "Thiếu TableId, ProductId hoặc Quantity.");
-
-                            int tableId = data["TableId"].Value<int>();
-                            int productId = data["ProductId"].Value<int>();
-                            int quantity = data["Quantity"].Value<int>();
+                            int tableId = data["TableId"]?.Value<int>() ?? 0;
+                            int productId = data["ProductId"]?.Value<int>() ?? 0;
+                            int quantity = data["Quantity"]?.Value<int>() ?? 0;
                             string note = (data["Note"]?.ToString() ?? "").Trim();
-
+                            if (tableId <= 0 || productId <= 0 || quantity <= 0 || note.Length > 255)
+                                return Fail(req.Type, "INVALID_PAYLOAD", "Kiểm tra bàn, món, số lượng và ghi chú (tối đa 255 ký tự).");
                             if (!ExecuteWithTableLock(tableId, () => _posDal.AddItemToTable(tableId, productId, quantity, note)))
                                 return Fail(MsgType.TABLE_BUSY, "TABLE_BUSY", "Bàn đang được máy khác thao tác, vui lòng thử lại!");
 
@@ -510,6 +580,7 @@ namespace CafeServer
                             return Ok(req.Type, new CheckoutResponseDTO { IsSuccess = success, TableId = tableId, FinalAmount = finalAmt });
                         }
 
+                    // ================= KDS & THỐNG KÊ =================
                     case MsgType.GET_PENDING_KDS_REQ:
                         return Ok(req.Type, _adapter.GetPendingKitchenItemsDto());
 
@@ -534,20 +605,29 @@ namespace CafeServer
                             if (!session.IsAdmin)
                                 return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ Admin được xem nhật ký hủy món!");
 
-                            string sql = "SELECT TOP 10 LogId, ActionType, Description, CreatedAt FROM AuditLogs ORDER BY CreatedAt DESC";
+                            string sql = @"SELECT TOP 10
+                                                a.LogId,
+                                                a.ActionType,
+                                                N'Hóa đơn #' + CAST(a.BillId AS NVARCHAR(20)) + N' - ' +
+                                                ISNULL(p.ProductName, N'SP #' + CAST(a.ProductId AS NVARCHAR(20))) +
+                                                N' (SL: ' + CAST(a.DeletedQuantity AS NVARCHAR(20)) + N')' AS Description,
+                                                a.LogTime AS CreatedAt
+                                           FROM AuditLogs a
+                                           LEFT JOIN Products p ON a.ProductId = p.ProductId
+                                           ORDER BY a.LogTime DESC";
                             return Ok(req.Type, DatabaseHelper.ExecuteQuery(sql, null));
                         }
 
                     case MsgType.SHIFT_CLOSE_REQ:
                         {
-                            string orderCount = data["OrderCount"]?.ToString() ?? "0";
-                            decimal.TryParse(data["TotalRevenue"]?.ToString(), out decimal totalRevenue);
-                            string actor = string.IsNullOrWhiteSpace(session.Username) ? "SYSTEM" : session.Username;
-                            string msg = $"[CHỐT CA - {actor}] {orderCount} đơn | Thu: {totalRevenue:N0} VNĐ";
+                            int orderCount = data["OrderCount"]?.Value<int>() ?? 0;
+                            decimal totalRevenue = data["TotalRevenue"]?.Value<decimal>() ?? 0m;
+                            string who = string.IsNullOrWhiteSpace(session.Username) ? "Chưa đăng nhập" : session.Username;
+                            string msg = $"[CHỐT CA - {who}] {orderCount} đơn | Thu: {totalRevenue:N0} VNĐ";
                             await BroadcastAsync(new PacketMessage
                             {
                                 Type = MsgType.CHAT_MESSAGE,
-                                PayloadJson = JsonConvert.SerializeObject(new { Sender = "SYSTEM", Text = msg, Message = msg })
+                                PayloadJson = JsonConvert.SerializeObject(new { Text = msg })
                             });
                             return Ok(req.Type, new { Sent = true });
                         }
@@ -563,6 +643,7 @@ namespace CafeServer
             }
         }
 
+        // Khóa đồng thời theo TableId chống 2 máy đặt/thanh toán trùng bàn
         private static bool ExecuteWithTableLock(int tableId, Action action)
         {
             object lockObj = _tableLocks.GetOrAdd(tableId, _ => new object());
@@ -578,6 +659,7 @@ namespace CafeServer
             }
         }
 
+        // Khóa 2 bàn theo thứ tự ID tăng dần để tránh Deadlock khi chuyển/gộp bàn
         private static bool ExecuteWithDualTableLock(int id1, int id2, Action action)
         {
             int first = Math.Min(id1, id2);
@@ -655,7 +737,6 @@ namespace CafeServer
                 try
                 {
                     await SendToSessionAsync(kv.Value, packet);
-                    
                 }
                 catch
                 {
@@ -665,3 +746,5 @@ namespace CafeServer
         }
     }
 }
+
+

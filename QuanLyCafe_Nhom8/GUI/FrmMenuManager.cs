@@ -1,20 +1,17 @@
-using System;
+﻿using System;
 using System.Data;
 using System.Drawing;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Newtonsoft.Json;
-using Protocol;
 using QuanLyCafe_Nhom8.Services;
-
 namespace QuanLyCafe_Nhom8.GUI
 {
     public class FrmMenuManager : Form
     {
-        private readonly MenuProxyService _menuProxy = new MenuProxyService();
         private int _selectedProductId = -1;
         private string _selectedImagePath = "";
+        private bool _isLoadingCategories = false;
 
         // Controls bên trái (Danh sách & Bộ lọc)
         private ComboBox cboFilterCategory;
@@ -32,11 +29,7 @@ namespace QuanLyCafe_Nhom8.GUI
         public FrmMenuManager()
         {
             BuildMenuManagerInterface();
-            this.Load += async (s, e) =>
-            {
-                await LoadCategoriesToCombosAsync();
-                await LoadProductGridAsync();
-            };
+            this.Load += FrmMenuManager_Load;
         }
 
         private void BuildMenuManagerInterface()
@@ -103,7 +96,11 @@ namespace QuanLyCafe_Nhom8.GUI
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 Font = new Font("Segoe UI", 10f)
             };
-            cboFilterCategory.SelectedIndexChanged += async (s, e) => await LoadProductGridAsync();
+            cboFilterCategory.SelectedIndexChanged += async (s, e) =>
+            {
+                if (!_isLoadingCategories)
+                    await LoadProductGridAsync();
+            };
 
             Label lblSearch = new Label
             {
@@ -120,7 +117,11 @@ namespace QuanLyCafe_Nhom8.GUI
                 Size = new Size(235, 28),
                 Font = new Font("Segoe UI", 10f)
             };
-            txtSearch.TextChanged += async (s, e) => await LoadProductGridAsync();
+            txtSearch.TextChanged += async (s, e) =>
+            {
+                if (!_isLoadingCategories)
+                    await LoadProductGridAsync();
+            };
 
             dgvProducts = new DataGridView
             {
@@ -225,7 +226,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
             // 4 nút thao tác CRUD chính
             Button btnInsert = CreateButton("➕ THÊM MÓN MỚI", new Point(20, 405), new Size(175, 44), Color.FromArgb(39, 174, 96), BtnInsert_Click);
-                        Button btnUpdate = CreateButton("💾 LƯU CẬP NHẬT", new Point(205, 405), new Size(175, 44), Color.FromArgb(230, 126, 34), BtnUpdate_Click);
+            Button btnUpdate = CreateButton("💾 LƯU CẬP NHẬT", new Point(205, 405), new Size(175, 44), Color.FromArgb(230, 126, 34), BtnUpdate_Click);
             Button btnToggle = CreateButton("🔄 BẬT / TẮT BÁN", new Point(20, 460), new Size(175, 44), Color.FromArgb(142, 68, 173), BtnToggle_Click);
             Button btnDelete = CreateButton("🗑 XÓA MÓN", new Point(205, 460), new Size(175, 44), Color.FromArgb(192, 57, 43), BtnDelete_Click);
 
@@ -271,26 +272,40 @@ namespace QuanLyCafe_Nhom8.GUI
             return btn;
         }
 
+        // ==================== TẢI DỮ LIỆU & ĐỒNG BỘ BẢNG ====================
+
         private async Task LoadCategoriesToCombosAsync()
         {
-            var res = await NetworkClient.Instance.SendRequestAsync(MsgType.GET_CATEGORIES_REQ, new { });
-            if (res == null || !res.Success || string.IsNullOrEmpty(res.PayloadJson)) return;
+            _isLoadingCategories = true;
+            try
+            {
+                DataTable dtCat = await NetworkClient.Instance.GetAllCategoriesAsync();
 
-            DataTable dtCat = JsonConvert.DeserializeObject<DataTable>(res.PayloadJson);
+                // Đổ vào ComboBox chi tiết bên phải
+                cboCategory.DataSource = dtCat.Copy();
+                cboCategory.DisplayMember = "CategoryName";
+                cboCategory.ValueMember = "CategoryId";
 
-            cboCategory.DataSource = dtCat.Copy();
-            cboCategory.DisplayMember = "CategoryName";
-            cboCategory.ValueMember = "CategoryId";
+                // Đổ vào ComboBox lọc bên trái (Có thêm mục 'Tất cả danh mục')
+                DataTable dtFilter = dtCat.Copy();
+                DataRow allRow = dtFilter.NewRow();
+                allRow["CategoryId"] = 0;
+                allRow["CategoryName"] = "--- Tất cả danh mục ---";
+                dtFilter.Rows.InsertAt(allRow, 0);
 
-            DataTable dtFilter = dtCat.Copy();
-            DataRow allRow = dtFilter.NewRow();
-            allRow["CategoryId"] = 0;
-            allRow["CategoryName"] = "--- Tất cả danh mục ---";
-            dtFilter.Rows.InsertAt(allRow, 0);
-
-            cboFilterCategory.DataSource = dtFilter;
-            cboFilterCategory.DisplayMember = "CategoryName";
-            cboFilterCategory.ValueMember = "CategoryId";
+                cboFilterCategory.DataSource = dtFilter;
+                cboFilterCategory.DisplayMember = "CategoryName";
+                cboFilterCategory.ValueMember = "CategoryId";
+            }
+            catch (Exception ex)
+            {
+                if (!this.IsDisposed)
+                    MessageBox.Show("Không thể tải danh mục từ Server:\n" + ex.Message, "Lỗi kết nối", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                _isLoadingCategories = false;
+            }
         }
 
         private async Task LoadProductGridAsync()
@@ -302,32 +317,38 @@ namespace QuanLyCafe_Nhom8.GUI
             }
 
             string kw = txtSearch != null ? txtSearch.Text : "";
-            var res = await NetworkClient.Instance.SendRequestAsync(MsgType.GET_ALL_PRODUCTS_REQ, new { CategoryId = filterCatId, Keyword = kw });
-            if (res == null || !res.Success || string.IsNullOrEmpty(res.PayloadJson)) return;
-
-            DataTable dt = JsonConvert.DeserializeObject<DataTable>(res.PayloadJson);
-            dgvProducts.DataSource = dt;
-
-            if (dgvProducts.Columns["ProductId"] != null) dgvProducts.Columns["ProductId"].Visible = false;
-            if (dgvProducts.Columns["CategoryId"] != null) dgvProducts.Columns["CategoryId"].Visible = false;
-            if (dgvProducts.Columns["ImagePath"] != null) dgvProducts.Columns["ImagePath"].Visible = false;
-
-            if (dgvProducts.Columns["STT"] != null) dgvProducts.Columns["STT"].FillWeight = 35;
-            if (dgvProducts.Columns["Tên món nước"] != null) dgvProducts.Columns["Tên món nước"].FillWeight = 150;
-            if (dgvProducts.Columns["Danh mục"] != null) dgvProducts.Columns["Danh mục"].FillWeight = 110;
-            if (dgvProducts.Columns["Đơn giá (VNĐ)"] != null)
+            try
             {
-                dgvProducts.Columns["Đơn giá (VNĐ)"].FillWeight = 80;
-                dgvProducts.Columns["Đơn giá (VNĐ)"].DefaultCellStyle.Format = "N0";
-            }
-            if (dgvProducts.Columns["Đang bán"] != null) dgvProducts.Columns["Đang bán"].FillWeight = 55;
+                DataTable dt = await NetworkClient.Instance.GetProductsForManagerAsync(filterCatId, kw);
+                dgvProducts.DataSource = dt;
 
-            int activeCount = 0;
-            foreach (DataRow r in dt.Rows)
-            {
-                if (Convert.ToBoolean(r["Đang bán"])) activeCount++;
+                // Ẩn các cột kỹ thuật, chỉ giữ lại cột hiển thị đẹp cho người dùng
+                if (dgvProducts.Columns["ProductId"] != null) dgvProducts.Columns["ProductId"].Visible = false;
+                if (dgvProducts.Columns["CategoryId"] != null) dgvProducts.Columns["CategoryId"].Visible = false;
+                if (dgvProducts.Columns["ImagePath"] != null) dgvProducts.Columns["ImagePath"].Visible = false;
+
+                if (dgvProducts.Columns["STT"] != null) dgvProducts.Columns["STT"].FillWeight = 35;
+                if (dgvProducts.Columns["Tên món nước"] != null) dgvProducts.Columns["Tên món nước"].FillWeight = 150;
+                if (dgvProducts.Columns["Danh mục"] != null) dgvProducts.Columns["Danh mục"].FillWeight = 110;
+                if (dgvProducts.Columns["Đơn giá (VNĐ)"] != null)
+                {
+                    dgvProducts.Columns["Đơn giá (VNĐ)"].FillWeight = 80;
+                    dgvProducts.Columns["Đơn giá (VNĐ)"].DefaultCellStyle.Format = "N0";
+                }
+                if (dgvProducts.Columns["Đang bán"] != null) dgvProducts.Columns["Đang bán"].FillWeight = 55;
+
+                int activeCount = 0;
+                foreach (DataRow r in dt.Rows)
+                {
+                    if (Convert.ToBoolean(r["Đang bán"])) activeCount++;
+                }
+                lblSummary.Text = $"Tổng: {dt.Rows.Count} món (Đang bán: {activeCount} | Ngừng bán: {dt.Rows.Count - activeCount})";
             }
-            lblSummary.Text = $"Tổng: {dt.Rows.Count} món (Đang bán: {activeCount} | Ngừng bán: {dt.Rows.Count - activeCount})";
+            catch (Exception ex)
+            {
+                if (!this.IsDisposed)
+                    MessageBox.Show("Không thể tải thực đơn từ Server:\n" + ex.Message, "Lỗi kết nối", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         private void DgvProducts_SelectionChanged(object sender, EventArgs e)
@@ -383,6 +404,8 @@ namespace QuanLyCafe_Nhom8.GUI
             txtProductName.Focus();
         }
 
+        // ==================== CÁC SỰ KIỆN THÊM / SỬA / XÓA / DANH MỤC ====================
+
         private void BtnChooseImg_Click(object sender, EventArgs e)
         {
             using (OpenFileDialog ofd = new OpenFileDialog())
@@ -418,15 +441,21 @@ namespace QuanLyCafe_Nhom8.GUI
 
                 if (prompt.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(txt.Text))
                 {
-                    var res = await NetworkClient.Instance.SendRequestAsync(MsgType.ADD_CATEGORY_REQ, new { CategoryName = txt.Text.Trim() });
-                    if (res != null && res.Success)
+                    try
                     {
-                        await LoadCategoriesToCombosAsync();
-                        MessageBox.Show("Đã thêm danh mục mới thành công!", "Thành công", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        if (await NetworkClient.Instance.AddCategoryAsync(txt.Text.Trim()))
+                        {
+                            await LoadCategoriesToCombosAsync();
+                            MessageBox.Show("Đã thêm danh mục mới thành công!", "Thành công", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                        else
+                        {
+                            MessageBox.Show("Không thể thêm danh mục mới.", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        MessageBox.Show(res?.Message ?? "Không thể thêm danh mục!", "Lỗi", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        MessageBox.Show("Lỗi khi thêm danh mục: " + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                 }
             }
@@ -450,29 +479,16 @@ namespace QuanLyCafe_Nhom8.GUI
             try
             {
                 int catId = Convert.ToInt32(cboCategory.SelectedValue);
-                var res = await NetworkClient.Instance.SendRequestAsync(MsgType.INSERT_PRODUCT_REQ, new
-                {
-                    CategoryId = catId,
-                    Name = name,
-                    Price = nudPrice.Value,
-                    ImagePath = _selectedImagePath,
-                    IsActive = chkIsActive.Checked
-                });
-
-                if (res != null && res.Success)
+                if (await NetworkClient.Instance.InsertProductAsync(catId, name, nudPrice.Value, _selectedImagePath, chkIsActive.Checked))
                 {
                     await LoadProductGridAsync();
                     ClearInputForm();
                     MessageBox.Show($"Đã thêm món [{name}] vào thực đơn!", "Hoàn tất", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
-                else
-                {
-                    MessageBox.Show(res?.Message ?? "Không thể thêm món!", "Lỗi", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Lỗi khi thêm món: " + ex.Message, "Lỗi hệ thống", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Lỗi khi thêm món: " + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -494,29 +510,15 @@ namespace QuanLyCafe_Nhom8.GUI
             try
             {
                 int catId = Convert.ToInt32(cboCategory.SelectedValue);
-                var res = await NetworkClient.Instance.SendRequestAsync(MsgType.UPDATE_PRODUCT_REQ, new
-                {
-                    ProductId = _selectedProductId,
-                    CategoryId = catId,
-                    Name = name,
-                    Price = nudPrice.Value,
-                    ImagePath = _selectedImagePath,
-                    IsActive = chkIsActive.Checked
-                });
-
-                if (res != null && res.Success)
+                if (await NetworkClient.Instance.UpdateProductAsync(_selectedProductId, catId, name, nudPrice.Value, _selectedImagePath, chkIsActive.Checked))
                 {
                     await LoadProductGridAsync();
                     MessageBox.Show($"Đã cập nhật thông tin món [{name}] thành công!", "Đã lưu", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
-                else
-                {
-                    MessageBox.Show(res?.Message ?? "Không thể cập nhật món!", "Lỗi", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Lỗi khi cập nhật món: " + ex.Message, "Lỗi hệ thống", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Lỗi khi cập nhật món: " + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -529,19 +531,20 @@ namespace QuanLyCafe_Nhom8.GUI
             }
 
             bool currentStatus = Convert.ToBoolean(dgvProducts.CurrentRow.Cells["Đang bán"].Value);
-                        string name = dgvProducts.CurrentRow.Cells["Tên món nước"].Value.ToString();
+            string name = dgvProducts.CurrentRow.Cells["Tên món nước"].Value.ToString();
 
-            var res = await NetworkClient.Instance.SendRequestAsync(MsgType.TOGGLE_PRODUCT_REQ, new
+            try
             {
-                ProductId = _selectedProductId,
-                CurrentStatus = currentStatus
-            });
-
-            if (res != null && res.Success)
+                if (await NetworkClient.Instance.ToggleProductStatusAsync(_selectedProductId, currentStatus))
+                {
+                    await LoadProductGridAsync();
+                    string statusMsg = !currentStatus ? "MỞ BÁN TRỞ LẠI" : "TẠM NGỪNG BÁN";
+                    MessageBox.Show($"Đã chuyển món [{name}] sang trạng thái: {statusMsg}!", "Cập nhật trạng thái", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
             {
-                await LoadProductGridAsync();
-                string statusMsg = !currentStatus ? "MỞ BÁN TRỞ LẠI" : "TẠM NGỪNG BÁN";
-                MessageBox.Show($"Đã chuyển món [{name}] sang trạng thái: {statusMsg}!", "Cập nhật trạng thái", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("Lỗi khi đổi trạng thái món: " + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -556,47 +559,66 @@ namespace QuanLyCafe_Nhom8.GUI
             string name = dgvProducts.CurrentRow.Cells["Tên món nước"].Value.ToString();
 
             DialogResult confirm = MessageBox.Show(
-                $"Bạn có chắc chắn muốn XÓA món [{name}] khỏi thực đơn?",
+                $"Bạn có chắc chắn muốn XÓA VĨNH VIỄN món [{name}] khỏi thực đơn?",
                 "Xác nhận xóa món",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
 
-            if (confirm == DialogResult.Yes)
+            if (confirm != DialogResult.Yes) return;
+
+            try
             {
-                try
+                var result = await NetworkClient.Instance.DeleteProductAsync(_selectedProductId);
+                if (result.InUse)
                 {
-                    var res = await NetworkClient.Instance.SendRequestAsync(MsgType.DELETE_PRODUCT_REQ, new { ProductId = _selectedProductId });
-                    if (res != null && res.Success)
+                    DialogResult softDel = MessageBox.Show(
+                        $"Món [{name}] đã từng phát sinh trong lịch sử Hóa đơn bán hàng (BillDetails).\n\n" +
+                        "Để bảo toàn dữ liệu thống kê doanh thu, bạn có muốn chuyển món này sang trạng thái [NGỪNG BÁN] thay vì xóa vĩnh viễn không?",
+                        "Bảo toàn lịch sử Hóa đơn",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question);
+
+                    if (softDel == DialogResult.Yes)
                     {
-                        await LoadProductGridAsync();
-                        ClearInputForm();
-                        MessageBox.Show($"Đã xóa món [{name}] và cập nhật lại số thứ tự!", "Đã xóa", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        if (await NetworkClient.Instance.ToggleProductStatusAsync(_selectedProductId, true))
+                        {
+                            await LoadProductGridAsync();
+                            MessageBox.Show($"Đã ẩn món [{name}] khỏi màn hình bán hàng POS!", "Đã ngừng bán", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
                     }
-                    else
-                    {
-                        MessageBox.Show(res?.Message ?? "Không thể xóa món!", "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    }
+                    return;
                 }
-                catch (Exception ex)
+
+                if (result.Deleted)
                 {
-                    MessageBox.Show("Lỗi khi xóa món: " + ex.Message, "Lỗi hệ thống", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    await LoadProductGridAsync();
+                    ClearInputForm();
+                    MessageBox.Show($"Đã xóa món [{name}] và cập nhật lại số thứ tự!", "Đã xóa", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Lỗi khi xóa món: " + ex.Message, "Lỗi Server", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
         private void InitializeComponent()
         {
             this.SuspendLayout();
+            // 
+            // FrmMenuManager
+            // 
             this.ClientSize = new System.Drawing.Size(282, 253);
             this.Name = "FrmMenuManager";
             this.Load += new System.EventHandler(this.FrmMenuManager_Load);
             this.ResumeLayout(false);
+
         }
 
-        private void FrmMenuManager_Load(object sender, EventArgs e)
+        private async void FrmMenuManager_Load(object sender, EventArgs e)
         {
+            await LoadCategoriesToCombosAsync();
+            await LoadProductGridAsync();
         }
     }
 }
-
-

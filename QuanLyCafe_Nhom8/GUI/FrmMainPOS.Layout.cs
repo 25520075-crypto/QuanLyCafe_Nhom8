@@ -150,7 +150,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 // Chạy trên luồng nền để giao diện POS không bị khựng khi chờ CafeServer trả ảnh VietQR
                 Bitmap qrBmp = await Task.Run(() => FetchQrServerFirst(amount, tableName));
 
-                if (targetBox.IsDisposed)
+                if (targetBox.IsDisposed || tableName != _selectedTableName || amount != FinalTotal)
                 {
                     qrBmp?.Dispose();
                     return;
@@ -376,6 +376,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
             txtNote = new TextBox
             {
+                MaxLength = 255,
                 Location = new Point(88, 111),
                 Size = new Size(412, 26),
                 Font = Theme.Regular95
@@ -651,7 +652,7 @@ namespace QuanLyCafe_Nhom8.GUI
                     foreach (TableDTO t in _cachedTables)
                     {
                         if (GetChannel(t.TableName) != modalChannel) continue;
-                        if (t.TableId == _selectedTableId) continue;
+                        if (t.TableId == _selectedTableId || _orders?.FindDraft(t.TableId) != null) continue;
 
                         bool isEmpty = t.Status == StatusEmpty;
                         bool isSelectable = isMoveToEmptyMode ? isEmpty : !isEmpty;

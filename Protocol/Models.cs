@@ -13,7 +13,6 @@ namespace Protocol
         public bool IsActive { get; set; }
         public string Email { get; set; }
     }
-
     public class CategoryDTO
     {
         public int CategoryId { get; set; }
