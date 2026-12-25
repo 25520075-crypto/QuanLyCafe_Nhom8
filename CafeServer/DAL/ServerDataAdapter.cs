@@ -79,6 +79,7 @@ namespace CafeServer.DAL
         {
             DataTable dt = _posDal.GetBillDetailsByTable(tableId);
             var list = new List<OrderItemDTO>();
+            bool hasNote = dt.Columns.Contains("Ghi chú");
             foreach (DataRow r in dt.Rows)
             {
                 list.Add(new OrderItemDTO
@@ -87,7 +88,8 @@ namespace CafeServer.DAL
                     ProductName = r["Tên món"].ToString(),
                     Quantity = Convert.ToInt32(r["SL"]),
                     UnitPrice = Convert.ToDecimal(r["Đơn giá"]),
-                    KitchenStatus = r["Trạng thái"].ToString()
+                    KitchenStatus = r["Trạng thái"].ToString(),
+                    Note = hasNote && r["Ghi chú"] != DBNull.Value ? r["Ghi chú"].ToString() : ""
                 });
             }
             return list;
@@ -97,6 +99,7 @@ namespace CafeServer.DAL
         {
             DataTable dt = _posDal.GetPendingKitchenItems();
             var list = new List<KitchenItemDTO>();
+            bool hasNote = dt.Columns.Contains("Ghi chú");
             foreach (DataRow r in dt.Rows)
             {
                 list.Add(new KitchenItemDTO
@@ -106,13 +109,13 @@ namespace CafeServer.DAL
                     ProductName = r["Tên món cần pha"].ToString(),
                     Quantity = Convert.ToInt32(r["Số lượng"]),
                     OrderTime = r["Giờ gọi"].ToString(),
-                    KitchenStatus = r["Trạng thái"].ToString()
+                    KitchenStatus = r["Trạng thái"].ToString(),
+                    Note = hasNote && r["Ghi chú"] != DBNull.Value ? r["Ghi chú"].ToString() : ""
                 });
             }
             return list;
         }
 
-        // Chuyển câu SQL từ FrmStatistics.cs về Server
         public List<BillStatDTO> GetRevenueStats(DateTime fromDate, DateTime toDate)
         {
             string sql = @"SELECT BillId, TableId, CheckInTime, CheckOutTime, PaymentMethod, DiscountPercent, TotalAmount 

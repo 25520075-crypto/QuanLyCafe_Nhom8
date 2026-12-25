@@ -27,7 +27,6 @@ namespace QuanLyCafe_Nhom8.GUI
             _netClient.OnServerEventReceived += OnTcpEventReceived;
             _netClient.OnConnectionStateChanged += OnTcpConnectionChanged;
 
-            // Tải danh sách món chờ bất đồng bộ sau khi Form đã hiển thị
             this.Shown += async (s, e) => await LoadPendingOrdersAsync();
         }
 
@@ -125,7 +124,6 @@ namespace QuanLyCafe_Nhom8.GUI
             this.Controls.Add(btnRefresh);
         }
 
-        // Nhận gói tin KDS_NEW_ORDER từ Server đẩy sang ngay khi Thu ngân bấm 'Gửi pha chế'
         private void OnTcpEventReceived(MsgType msgType, string payload)
         {
             if (this.IsDisposed || !this.IsHandleCreated) return;
@@ -144,7 +142,6 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
-        // Tự động đồng bộ lại danh sách khi kết nối lại mạng thành công
         private void OnTcpConnectionChanged(bool connected, string statusText)
         {
             if (this.IsDisposed || !this.IsHandleCreated) return;
@@ -170,13 +167,15 @@ namespace QuanLyCafe_Nhom8.GUI
                 DataTable dt = await _netClient.GetPendingKitchenItemsAsync();
                 if (this.IsDisposed) return;
 
-                             dgvPending.DataSource = dt;
-             if (dgvPending.Columns.Contains("Note"))
-             {
-                 dgvPending.Columns["Note"].HeaderText = "Ghi chú";
-                 dgvPending.Columns["Note"].DefaultCellStyle.ForeColor = Color.FromArgb(198, 40, 40);
-                 dgvPending.Columns["Note"].DefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Italic);
-             }
+                dgvPending.DataSource = dt;
+                if (dgvPending.Columns.Contains("Ghi chú"))
+                {
+                    var noteCol = dgvPending.Columns["Ghi chú"];
+                    noteCol.HeaderText = "Ghi chú";
+                    noteCol.DefaultCellStyle.ForeColor = Color.FromArgb(198, 40, 40);
+                    noteCol.DefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Italic);
+                    noteCol.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+                }
 
                 lblCount.Text = $"Đang chờ: {dt.Rows.Count} món";
             }
