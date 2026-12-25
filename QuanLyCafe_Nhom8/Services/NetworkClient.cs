@@ -463,8 +463,9 @@ namespace QuanLyCafe_Nhom8.Services
             }
         }
 
-        private static T DeserializeOrThrow<T>(PacketMessage res)
+        internal static T DeserializeOrThrow<T>(PacketMessage res)
         {
+            if (res == null) throw new Exception("Không nhận được phản hồi từ CafeServer.");
             if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
             return JsonConvert.DeserializeObject<T>(res.PayloadJson);
         }
@@ -488,7 +489,7 @@ namespace QuanLyCafe_Nhom8.Services
 
         public async Task<List<ProductDTO>> GetActiveProductsAsync()
         {
-                        var res = await SendRequestAsync(MsgType.GET_ACTIVE_PRODUCTS_REQ).ConfigureAwait(false);
+            var res = await SendRequestAsync(MsgType.GET_ACTIVE_PRODUCTS_REQ).ConfigureAwait(false);
             return DeserializeOrThrow<List<ProductDTO>>(res);
         }
 
@@ -625,6 +626,21 @@ namespace QuanLyCafe_Nhom8.Services
             return dto;
         }
 
+        public async Task CloseShiftAsync(DateTime fromDate, DateTime toDate, int orderCount, decimal totalRevenue, string summary)
+        {
+            var res = await SendRequestAsync(MsgType.SHIFT_CLOSE_REQ, new
+            {
+                FromDate = fromDate.Date.ToString("yyyy-MM-dd"),
+                ToDate = toDate.Date.ToString("yyyy-MM-dd"),
+                OrderCount = orderCount,
+                TotalRevenue = totalRevenue,
+                Summary = summary
+            }).ConfigureAwait(false);
+
+            if (res == null || !res.Success)
+                throw new Exception(string.IsNullOrWhiteSpace(res?.Message) ? (res?.ErrorCode ?? "Không thể chốt ca.") : res.Message);
+        }
+
         public async Task<Bitmap> GetVietQrBitmapAsync(decimal amount, string tableName)
         {
             var res = await SendRequestAsync(MsgType.GET_VIETQR_REQ, new { Amount = amount, TableName = tableName }, 15000).ConfigureAwait(false);
@@ -647,7 +663,7 @@ namespace QuanLyCafe_Nhom8.Services
             dt.Columns.Add("Số lượng", typeof(int));
             dt.Columns.Add("Giờ gọi", typeof(string));
             dt.Columns.Add("Trạng thái", typeof(string));
-                        dt.Columns.Add("Ghi chú", typeof(string));
+            dt.Columns.Add("Ghi chú", typeof(string));
 
             foreach (var it in items)
                 dt.Rows.Add(it.BillDetailId, it.TableName, it.ProductName, it.Quantity, it.OrderTime, it.KitchenStatus, it.Note ?? "");
@@ -721,4 +737,3 @@ namespace QuanLyCafe_Nhom8.Services
         }
     }
 }
-
