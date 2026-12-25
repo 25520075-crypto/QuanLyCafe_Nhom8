@@ -20,6 +20,17 @@ using Protocol;
 
 namespace QuanLyCafe_Nhom8.Services
 {
+    public sealed class ServerRequestException : Exception
+    {
+        public string ErrorCode { get; }
+
+        internal ServerRequestException(PacketMessage response)
+            : base(string.IsNullOrWhiteSpace(response.Message) ? response.ErrorCode : response.Message)
+        {
+            ErrorCode = response.ErrorCode;
+        }
+    }
+
     public sealed class NetworkClient
     {
         private static readonly Lazy<NetworkClient> _instance = new Lazy<NetworkClient>(() => new NetworkClient());
@@ -27,6 +38,8 @@ namespace QuanLyCafe_Nhom8.Services
 
         private volatile TcpClient _tcpClient;
         private volatile Stream _stream;
+        // Khi kết nối lại, chỉ công bố luồng cho POS sau khi LOGIN_REQ thành công.
+        private volatile Stream _readyStream;
         private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _connectLock = new SemaphoreSlim(1, 1);
         private readonly object _authLock = new object();
@@ -59,8 +72,8 @@ namespace QuanLyCafe_Nhom8.Services
             get
             {
                 var c = _tcpClient;
-                var s = _stream;
-                return c != null && c.Connected && s != null;
+                var s = _readyStream;
+                return s != null && ReferenceEquals(s, _stream) && c?.Client?.Connected == true;
             }
         }
 
@@ -118,12 +131,13 @@ namespace QuanLyCafe_Nhom8.Services
                 _cts = null;
                 clientToClose = _tcpClient;
                 streamToClose = _stream;
+                _readyStream = null;
                 _tcpClient = null;
                 _stream = null;
+                FailAllPendingRequests("Ứng dụng đang đóng kết nối.");
             }
 
             try { ctsToCancel?.Cancel(); } catch { }
-            FailAllPendingRequests("Ứng dụng đang đóng kết nối.");
             try { streamToClose?.Dispose(); } catch { }
             try { clientToClose?.Close(); } catch { }
             try { ctsToCancel?.Dispose(); } catch { }
@@ -185,16 +199,14 @@ namespace QuanLyCafe_Nhom8.Services
         {
             if (IsConnected) return true;
 
-            bool newlyConnected = false;
-            string connectedStatusMsg = null;
-            TcpClient connectedClient = null;
-            Stream connectedStream = null;
-
+            var lifetime = _cts;
             await _connectLock.WaitAsync().ConfigureAwait(false);
             TcpClient newClient = null;
             Stream newStream = null;
+            bool published = false;
             try
             {
+                if (!ReferenceEquals(lifetime, _cts)) return false;
                 if (IsConnected) return true;
 
                 if (!string.IsNullOrWhiteSpace(ConfiguredServerIp))
@@ -220,7 +232,7 @@ namespace QuanLyCafe_Nhom8.Services
 
                 var connectTask = newClient.ConnectAsync(ServerHost, ServerPort);
                 var finished = await Task.WhenAny(connectTask, Task.Delay(4000)).ConfigureAwait(false);
-                if (finished != connectTask || !newClient.Connected)
+                if (finished != connectTask)
                 {
                     newClient.Close();
                     return false;
@@ -257,44 +269,26 @@ namespace QuanLyCafe_Nhom8.Services
                     newStream = rawStream;
                 }
 
-                var oldClient = _tcpClient;
-                var oldStream = _stream;
-                _tcpClient = newClient;
-                _stream = newStream;
+                AbortConnectionIfCurrent(_stream, "Đang kết nối lại tới CafeServer.");
+                CancellationToken token;
+                lock (_lifecycleLock)
+                {
+                    if (!ReferenceEquals(lifetime, _cts))
+                    {
+                        newStream.Dispose();
+                        newClient.Close();
+                        return false;
+                    }
+                    token = lifetime?.Token ?? CancellationToken.None;
+                    _tcpClient = newClient;
+                    _stream = newStream;
+                    published = true;
+                }
+
                 Interlocked.Exchange(ref _lastActivityTicksUtc, DateTime.UtcNow.Ticks);
+                _ = Task.Run(() => ReceiveLoopAsync(newClient, newStream, token));
 
-                if (oldStream != null && !ReferenceEquals(oldStream, newStream))
-                {
-                    try { oldStream.Dispose(); } catch { }
-                }
-                if (oldClient != null && !ReferenceEquals(oldClient, newClient))
-                {
-                    try { oldClient.Close(); } catch { }
-                }
-
-                string modeLabel = UseTls ? "TLS 1.2" : "Plaintext";
-                connectedStatusMsg = $"Đã kết nối TCP/{modeLabel} ({ServerHost}:{ServerPort})";
-
-                var token = _cts?.Token ?? CancellationToken.None;
-                connectedClient = newClient;
-                connectedStream = newStream;
-                _ = Task.Run(() => ReceiveLoopAsync(connectedClient, connectedStream, token));
-                newlyConnected = true;
-            }
-            catch (Exception ex)
-            {
-                try { newStream?.Dispose(); } catch { }
-                try { newClient?.Close(); } catch { }
-                OnConnectionStateChanged?.Invoke(false, $"Lỗi kết nối ({ServerHost}:{ServerPort}): {ex.Message}");
-                return false;
-            }
-            finally
-            {
-                _connectLock.Release();
-            }
-
-            if (newlyConnected)
-            {
+                // Giữ _connectLock đến khi phiên sẵn sàng. Chỉ LOGIN_REQ đi trực tiếp.
                 string savedUser;
                 string savedPass;
                 lock (_authLock)
@@ -305,29 +299,41 @@ namespace QuanLyCafe_Nhom8.Services
 
                 if (!string.IsNullOrWhiteSpace(savedUser) && savedPass != null)
                 {
-                    try
-                    {
-                        var reAuthRes = await SendRequestDirectAsync(
-                            MsgType.LOGIN_REQ,
-                            new { Username = savedUser, Password = savedPass }).ConfigureAwait(false);
-                        if (reAuthRes == null || !reAuthRes.Success)
-                        {
-                            AbortConnectionIfCurrent(connectedClient, connectedStream, "Xác thực lại phiên sau reconnect thất bại.");
-                            return false;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        AbortConnectionIfCurrent(connectedClient, connectedStream, $"Lỗi xác thực lại phiên sau reconnect: {ex.Message}");
-                        return false;
-                    }
+                    var reAuthRes = await SendRequestDirectAsync(
+                        newStream, MsgType.LOGIN_REQ,
+                        new { Username = savedUser, Password = savedPass }).ConfigureAwait(false);
+                    if (!reAuthRes.Success) throw new ServerRequestException(reAuthRes);
                 }
 
-                OnConnectionStateChanged?.Invoke(true, connectedStatusMsg);
-                return true;
+                lock (_lifecycleLock)
+                {
+                    if (!ReferenceEquals(_stream, newStream)) return false;
+                    _readyStream = newStream;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (published)
+                {
+                    AbortConnectionIfCurrent(newStream, $"Lỗi kết nối ({ServerHost}:{ServerPort}): {ex.Message}");
+                }
+                else
+                {
+                    try { newStream?.Dispose(); } catch { }
+                    try { newClient?.Close(); } catch { }
+                }
+                if (ex is ServerRequestException || ex is TimeoutException) throw;
+                return false;
+            }
+            finally
+            {
+                _connectLock.Release();
             }
 
-            return IsConnected;
+            if (!ReferenceEquals(_readyStream, newStream)) return false;
+            string modeLabel = UseTls ? "TLS 1.2" : "Plaintext";
+            OnConnectionStateChanged?.Invoke(true, $"Đã kết nối TCP/{modeLabel} ({ServerHost}:{ServerPort})");
+            return true;
         }
 
         private void FailAllPendingRequests(string message)
@@ -339,24 +345,23 @@ namespace QuanLyCafe_Nhom8.Services
             }
         }
 
-        private void AbortConnectionIfCurrent(TcpClient client, Stream stream, string statusMessage)
+        private void AbortConnectionIfCurrent(Stream stream, string statusMessage)
         {
-            bool wasCurrent = false;
-            if (stream != null && ReferenceEquals(_stream, stream))
+            TcpClient client;
+            lock (_lifecycleLock)
             {
-                wasCurrent = true;
+                if (stream == null || !ReferenceEquals(_stream, stream)) return;
+                client = _tcpClient;
+                _readyStream = null;
                 _stream = null;
                 _tcpClient = null;
+                FailAllPendingRequests("Mất kết nối tới CafeServer.");
             }
 
             try { stream?.Dispose(); } catch { }
             try { client?.Close(); } catch { }
 
-            if (wasCurrent)
-            {
-                FailAllPendingRequests("Mất kết nối tới CafeServer.");
-                OnConnectionStateChanged?.Invoke(false, statusMessage);
-            }
+            OnConnectionStateChanged?.Invoke(false, statusMessage);
         }
 
         private async Task MaintainConnectionLoopAsync(CancellationToken token)
@@ -369,13 +374,13 @@ namespace QuanLyCafe_Nhom8.Services
                     {
                         await EnsureConnectedAsync().ConfigureAwait(false);
                     }
-                    await Task.Delay(3000, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
                 catch { }
+                await Task.Delay(3000, token).ConfigureAwait(false);
             }
         }
 
@@ -386,25 +391,24 @@ namespace QuanLyCafe_Nhom8.Services
                 try
                 {
                     await Task.Delay(10000, token).ConfigureAwait(false);
-                    var currentClient = _tcpClient;
-                    var currentStream = _stream;
-                    if (currentClient == null || currentStream == null || !currentClient.Connected) continue;
+                    var currentStream = _readyStream;
+                    if (currentStream == null) continue;
 
                     // Nếu quá 30s không nhận bất kỳ gói nào (kể cả PONG) -> coi như mất mạng ngầm (half-open)
                     long lastTicks = Interlocked.Read(ref _lastActivityTicksUtc);
                     if (DateTime.UtcNow - new DateTime(lastTicks, DateTimeKind.Utc) > TimeSpan.FromSeconds(30))
                     {
-                        AbortConnectionIfCurrent(currentClient, currentStream, "Hết thời gian Heartbeat (30s) - Đang kết nối lại...");
+                        AbortConnectionIfCurrent(currentStream, "Hết thời gian Heartbeat (30s) - Đang kết nối lại...");
                         continue;
                     }
 
                     try
                     {
-                        await SendPacketInternalAsync(new PacketMessage { Type = MsgType.PING }).ConfigureAwait(false);
+                        await SendPacketInternalAsync(currentStream, new PacketMessage { Type = MsgType.PING }).ConfigureAwait(false);
                     }
                     catch
                     {
-                        AbortConnectionIfCurrent(currentClient, currentStream, "Lỗi gửi Heartbeat PING - Đang kết nối lại...");
+                        AbortConnectionIfCurrent(currentStream, "Lỗi gửi Heartbeat PING - Đang kết nối lại...");
                     }
                 }
                 catch (OperationCanceledException)
@@ -415,16 +419,19 @@ namespace QuanLyCafe_Nhom8.Services
             }
         }
 
-        private async Task SendPacketInternalAsync(PacketMessage packet)
+        private async Task SendPacketInternalAsync(Stream stream, PacketMessage packet)
         {
             await _writeLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                var client = _tcpClient;
-                var stream = _stream;
-                if (client == null || stream == null || !client.Connected)
+                // Không chuyển lệnh đã xếp hàng của phiên cũ sang phiên kết nối mới.
+                if (stream == null || !ReferenceEquals(stream, _stream))
                     throw new IOException("Chưa kết nối tới CafeServer.");
                 await FramingHelper.SendPacketAsync(stream, packet).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException || ex is SocketException)
+            {
+                throw new IOException("Mất kết nối khi gửi dữ liệu đến CafeServer.", ex);
             }
             finally
             {
@@ -472,7 +479,7 @@ namespace QuanLyCafe_Nhom8.Services
             catch { }
             finally
             {
-                AbortConnectionIfCurrent(client, stream, "Mất kết nối TCP - Đang kết nối lại...");
+                AbortConnectionIfCurrent(stream, "Mất kết nối TCP - Đang kết nối lại...");
             }
         }
 
@@ -480,12 +487,12 @@ namespace QuanLyCafe_Nhom8.Services
         public async Task<PacketMessage> SendRequestAsync(MsgType type, object payload = null, int timeoutMs = 8000)
         {
             if (!await EnsureConnectedAsync().ConfigureAwait(false))
-                throw new Exception($"Không kết nối được tới CafeServer ({ServerHost}:{ServerPort}).");
+                throw new IOException($"Không kết nối được tới CafeServer ({ServerHost}:{ServerPort}).");
 
-            return await SendRequestDirectAsync(type, payload, timeoutMs).ConfigureAwait(false);
+            return await SendRequestDirectAsync(_readyStream, type, payload, timeoutMs).ConfigureAwait(false);
         }
 
-        private async Task<PacketMessage> SendRequestDirectAsync(MsgType type, object payload = null, int timeoutMs = 8000)
+        private async Task<PacketMessage> SendRequestDirectAsync(Stream stream, MsgType type, object payload = null, int timeoutMs = 8000)
         {
             var req = new PacketMessage
             {
@@ -499,12 +506,18 @@ namespace QuanLyCafe_Nhom8.Services
 
             try
             {
-                await SendPacketInternalAsync(req).ConfigureAwait(false);
+                await SendPacketInternalAsync(stream, req).ConfigureAwait(false);
                 var completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
                 if (completed != tcs.Task)
                     throw new TimeoutException($"Server không phản hồi yêu cầu {type} sau {timeoutMs / 1000}s.");
 
                 return await tcs.Task.ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                _pendingRequests.TryRemove(req.RequestId, out _);
+                AbortConnectionIfCurrent(stream, "Mất kết nối khi gửi yêu cầu tới CafeServer.");
+                throw;
             }
             finally
             {
@@ -514,7 +527,7 @@ namespace QuanLyCafe_Nhom8.Services
 
         private static T DeserializeOrThrow<T>(PacketMessage res)
         {
-            if (!res.Success) throw new Exception(string.IsNullOrWhiteSpace(res.Message) ? res.ErrorCode : res.Message);
+            if (!res.Success) throw new ServerRequestException(res);
             return JsonConvert.DeserializeObject<T>(res.PayloadJson);
         }
 
@@ -841,13 +854,13 @@ namespace QuanLyCafe_Nhom8.Services
         public async Task AddItemToTableAsync(int tableId, int productId, int quantity)
         {
             var res = await SendRequestAsync(MsgType.ADD_ITEM_REQ, new { TableId = tableId, ProductId = productId, Quantity = quantity }).ConfigureAwait(false);
-            if (!res.Success) throw new Exception(res.Message);
+            if (!res.Success) throw new ServerRequestException(res);
         }
 
         public async Task<int> SendTableOrderToKitchenAsync(int tableId, string tableName)
         {
             var res = await SendRequestAsync(MsgType.SEND_KITCHEN_REQ, new { TableId = tableId }).ConfigureAwait(false);
-            if (!res.Success) throw new Exception(res.Message);
+            if (!res.Success) throw new ServerRequestException(res);
             int count = JObject.Parse(res.PayloadJson)["SentCount"]?.Value<int>() ?? 0;
             if (count > 0)
                 await SendChatAsync($"[Quầy Thu Ngân]: Đã gửi {count} món của {tableName} xuống Quầy Pha Chế!").ConfigureAwait(false);
@@ -857,7 +870,7 @@ namespace QuanLyCafe_Nhom8.Services
         public async Task RemoveBillDetailItemAsync(int billDetailId, int tableId, string tableName, string itemName, bool isSentToKitchen, string managerName)
         {
             var res = await SendRequestAsync(MsgType.REMOVE_ITEM_REQ, new { TableId = tableId, BillDetailId = billDetailId }).ConfigureAwait(false);
-            if (!res.Success) throw new Exception(res.Message);
+            if (!res.Success) throw new ServerRequestException(res);
             if (isSentToKitchen)
                 await SendChatAsync($"⚠️ [CẢNH BÁO HỦY MÓN] Bàn: {tableName} | Món: {itemName} | Duyệt: {managerName}").ConfigureAwait(false);
         }
@@ -865,13 +878,13 @@ namespace QuanLyCafe_Nhom8.Services
         public async Task MoveToEmptyTableAsync(int sourceTableId, int targetTableId)
         {
             var res = await SendRequestAsync(MsgType.MOVE_TABLE_REQ, new { SourceTableId = sourceTableId, TargetTableId = targetTableId }).ConfigureAwait(false);
-            if (!res.Success) throw new Exception(res.Message);
+            if (!res.Success) throw new ServerRequestException(res);
         }
 
         public async Task MergeOccupiedTablesAsync(int sourceTableId, int targetTableId)
         {
             var res = await SendRequestAsync(MsgType.MERGE_TABLE_REQ, new { SourceTableId = sourceTableId, TargetTableId = targetTableId }).ConfigureAwait(false);
-            if (!res.Success) throw new Exception(res.Message);
+            if (!res.Success) throw new ServerRequestException(res);
         }
 
         public async Task<CheckoutResponseDTO> CheckoutTableAsync(int tableId, string tableName, int discountPercent, string paymentMethod)
@@ -919,7 +932,7 @@ namespace QuanLyCafe_Nhom8.Services
         public async Task MarkKitchenItemDoneAsync(int billDetailId, string tableName, string productName)
         {
             var res = await SendRequestAsync(MsgType.KDS_COMPLETE_ITEM_REQ, new { BillDetailId = billDetailId }).ConfigureAwait(false);
-            if (!res.Success) throw new Exception(res.Message);
+            if (!res.Success) throw new ServerRequestException(res);
             await SendChatAsync($"✅ [Quầy Pha Chế]: Đã làm xong [{productName}] cho [{tableName}]!").ConfigureAwait(false);
         }
 

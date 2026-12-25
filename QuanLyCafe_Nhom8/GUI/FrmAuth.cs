@@ -1012,7 +1012,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 Protocol.UserDTO user = await NetworkClient.Instance.LoginAsync(u, p);
                 if (user != null)
                 {
-                    FrmMainPOS frmPos = new FrmMainPOS();
+                    FrmMainPOS frmPos = new FrmMainPOS(user.Username);
                     AttachRoleAndAdminToolsToPOS(frmPos, user);
                     frmPos.Show();
 

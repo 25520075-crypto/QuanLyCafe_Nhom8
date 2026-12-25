@@ -45,11 +45,7 @@ namespace QuanLyCafe_Nhom8.Services
                         Products = products ?? new List<ProductDTO>()
                     };
 
-                    string json = JsonConvert.SerializeObject(snapshot, Formatting.Indented);
-                    string tmpPath = CacheFilePath + ".tmp";
-                    File.WriteAllText(tmpPath, json, Encoding.UTF8);
-                    File.Copy(tmpPath, CacheFilePath, true);
-                    File.Delete(tmpPath);
+                    OfflineOutboxService.SaveJson(CacheFilePath, snapshot);
                 }
                 catch { }
             }
