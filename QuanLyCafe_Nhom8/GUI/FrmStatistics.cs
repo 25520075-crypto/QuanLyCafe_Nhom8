@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Data;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -41,7 +40,7 @@ namespace QuanLyCafe_Nhom8.GUI
         public FrmStatistics()
         {
             InitUI();
-            LoadData();
+            this.Shown += (s, e) => LoadData();
         }
 
         private void InitUI()
@@ -172,6 +171,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
         private async void LoadData()
         {
+            if (this.IsDisposed) return;
             btnLoc.Enabled = false;
             try
             {
@@ -181,45 +181,40 @@ namespace QuanLyCafe_Nhom8.GUI
                     ToDate = dtpDen.Value.Date.ToString("yyyy-MM-dd")
                 });
 
+                if (this.IsDisposed) return;
+
                 if (res == null || !res.Success)
                 {
                     MessageBox.Show(res?.Message ?? "Không thể kết nối Server!", "Lỗi tải thống kê");
                     return;
                 }
 
-                DataTable dt = string.IsNullOrWhiteSpace(res.PayloadJson)
-                    ? new DataTable()
-                    : (JsonConvert.DeserializeObject<DataTable>(res.PayloadJson) ?? new DataTable());
+                List<BillStatDTO> rows = string.IsNullOrWhiteSpace(res.PayloadJson)
+                    ? new List<BillStatDTO>()
+                    : (JsonConvert.DeserializeObject<List<BillStatDTO>>(res.PayloadJson) ?? new List<BillStatDTO>());
 
-                dgv.DataSource = dt;
+                dgv.DataSource = rows;
 
-                soDon = dt.Rows.Count;
+                soDon = rows.Count;
                 tongTien = 0;
                 tongGiamGia = 0;
                 doanhThuTheoNgay.Clear();
 
-                bool hasAmount = dt.Columns.Contains("TotalAmount");
-                bool hasDisc = dt.Columns.Contains("DiscountPercent");
-                bool hasTime = dt.Columns.Contains("CheckOutTime");
-
-                foreach (DataRow r in dt.Rows)
+                foreach (var r in rows)
                 {
-                    decimal amount = (hasAmount && r["TotalAmount"] != DBNull.Value) ? Convert.ToDecimal(r["TotalAmount"]) : 0;
+                    decimal amount = r.TotalAmount;
                     tongTien += amount;
 
-                    if (hasDisc && r["DiscountPercent"] != DBNull.Value)
+                    if (r.DiscountPercent > 0 && r.DiscountPercent < 100)
                     {
-                        decimal disc = Convert.ToDecimal(r["DiscountPercent"]);
-                        if (disc > 0 && disc < 100)
-                            tongGiamGia += (amount / (1 - disc / 100m)) - amount;
+                        decimal disc = r.DiscountPercent;
+                        tongGiamGia += (amount / (1 - disc / 100m)) - amount;
                     }
 
-                    if (hasTime && r["CheckOutTime"] != DBNull.Value)
-                    {
-                        string ngay = Convert.ToDateTime(r["CheckOutTime"]).ToString("dd/MM");
-                        if (!doanhThuTheoNgay.ContainsKey(ngay)) doanhThuTheoNgay[ngay] = 0;
-                        doanhThuTheoNgay[ngay] += amount;
-                    }
+                    DateTime timeRef = r.CheckOutTime ?? r.CheckInTime;
+                    string ngay = timeRef.ToString("dd/MM");
+                    if (!doanhThuTheoNgay.ContainsKey(ngay)) doanhThuTheoNgay[ngay] = 0;
+                    doanhThuTheoNgay[ngay] += amount;
                 }
 
                 lblDon.Text = "Số đơn: " + soDon;
@@ -229,11 +224,12 @@ namespace QuanLyCafe_Nhom8.GUI
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Lỗi tải thống kê: " + ex.Message);
+                if (!this.IsDisposed)
+                    MessageBox.Show("Lỗi tải thống kê: " + ex.Message);
             }
             finally
             {
-                btnLoc.Enabled = true;
+                if (!btnLoc.IsDisposed) btnLoc.Enabled = true;
             }
         }
 
@@ -340,12 +336,12 @@ namespace QuanLyCafe_Nhom8.GUI
 
         private async void BtnChotCa_Click(object sender, EventArgs e)
         {
+            if (this.IsDisposed) return;
             btnChotCa.Enabled = false;
             try
             {
                 string summary = $"[CHỐT CA] Số đơn: {soDon} | Doanh thu: {tongTien:N0} VNĐ | Giảm giá: {tongGiamGia:N0} VNĐ ({DateTime.Now:HH:mm dd/MM/yyyy})";
 
-                // Gửi SHIFT_CLOSE_REQ nếu protocol có; nếu không thì gửi thẳng CHAT_MESSAGE
                 var res = await NetworkClient.Instance.SendRequestAsync(MsgType.SHIFT_CLOSE_REQ, new
                 {
                     FromDate = dtpTu.Value.Date.ToString("yyyy-MM-dd"),
@@ -355,29 +351,36 @@ namespace QuanLyCafe_Nhom8.GUI
                     Summary = summary
                 });
 
+                if (this.IsDisposed) return;
+
                 if (res == null || !res.Success)
                 {
-                    await NetworkClient.Instance.SendChatAsync(summary);
+                    MessageBox.Show(res?.Message ?? "Không thể gửi lệnh chốt ca tới Server!", "Lỗi chốt ca", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
                 }
 
                 MessageBox.Show("Đã chốt ca và gửi tổng kết doanh thu vào khung Chat nội bộ!", "Chốt ca", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Lỗi chốt ca: " + ex.Message);
+                if (!this.IsDisposed)
+                    MessageBox.Show("Lỗi chốt ca: " + ex.Message);
             }
             finally
             {
-                btnChotCa.Enabled = true;
+                if (!btnChotCa.IsDisposed) btnChotCa.Enabled = true;
             }
         }
 
         private async void BtnHuy_Click(object sender, EventArgs e)
         {
+            if (this.IsDisposed) return;
             btnHuy.Enabled = false;
             try
             {
                 var res = await NetworkClient.Instance.SendRequestAsync(MsgType.GET_AUDIT_LOGS_REQ, new { });
+
+                if (this.IsDisposed) return;
 
                 if (res == null || !res.Success)
                 {
@@ -385,11 +388,11 @@ namespace QuanLyCafe_Nhom8.GUI
                     return;
                 }
 
-                DataTable dtLogs = string.IsNullOrWhiteSpace(res.PayloadJson)
-                    ? new DataTable()
-                    : (JsonConvert.DeserializeObject<DataTable>(res.PayloadJson) ?? new DataTable());
+                List<AuditLogDTO> logs = string.IsNullOrWhiteSpace(res.PayloadJson)
+                    ? new List<AuditLogDTO>()
+                    : (JsonConvert.DeserializeObject<List<AuditLogDTO>>(res.PayloadJson) ?? new List<AuditLogDTO>());
 
-                if (dtLogs.Rows.Count == 0)
+                if (logs.Count == 0)
                 {
                     MessageBox.Show("Chưa có thao tác hủy món hoặc cảnh báo nào được ghi nhận.", "Giám sát AuditLogs");
                     return;
@@ -397,25 +400,24 @@ namespace QuanLyCafe_Nhom8.GUI
 
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("NHẬT KÝ GIÁM SÁT HỦY MÓN / THAO TÁC GẦN NHẤT:\n");
-                foreach (DataRow r in dtLogs.Rows)
+                foreach (var r in logs)
                 {
-                    string timeText = dtLogs.Columns.Contains("CreatedAt") && r["CreatedAt"] != DBNull.Value
-                        ? Convert.ToDateTime(r["CreatedAt"]).ToString("HH:mm dd/MM")
+                    string timeText = r.CreatedAt != default(DateTime)
+                        ? r.CreatedAt.ToString("HH:mm dd/MM")
                         : "--:--";
-                    string action = dtLogs.Columns.Contains("ActionType") ? r["ActionType"]?.ToString() : "";
-                    string desc = dtLogs.Columns.Contains("Description") ? r["Description"]?.ToString() : "";
-                    sb.AppendLine($"• [{timeText}] {action}: {desc}");
+                    sb.AppendLine($"• [{timeText}] {r.ActionType}: {r.Description}");
                 }
 
                 MessageBox.Show(sb.ToString(), "Cảnh Báo Giám Sát Nội Bộ", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Lỗi kiểm tra nhật ký: " + ex.Message, "Giám sát nội bộ");
+                if (!this.IsDisposed)
+                    MessageBox.Show("Lỗi kiểm tra nhật ký: " + ex.Message, "Giám sát nội bộ");
             }
             finally
             {
-                btnHuy.Enabled = true;
+                if (!btnHuy.IsDisposed) btnHuy.Enabled = true;
             }
         }
     }

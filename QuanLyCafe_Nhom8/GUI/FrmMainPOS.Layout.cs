@@ -64,6 +64,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private Label lblTotalAmount;
         private PictureBox picVietQR;
         private FrmKDS _kdsForm;
+
         // ==================== CÁC HÀM TIỆN ÍCH GIAO DIỆN ====================
 
         private static Panel MakeCardPanel(Point loc, Size size)
@@ -147,7 +148,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 Cursor.Current = Cursors.WaitCursor;
 
                 // Chạy trên luồng nền để giao diện POS không bị khựng khi chờ CafeServer trả ảnh VietQR
-                Bitmap qrBmp = await System.Threading.Tasks.Task.Run(() => FetchQrServerFirst(amount, tableName));
+                Bitmap qrBmp = await Task.Run(() => FetchQrServerFirst(amount, tableName));
 
                 if (targetBox.IsDisposed)
                 {
@@ -179,7 +180,7 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 if (_netClient != null && _netClient.IsConnected)
                 {
-                    Bitmap serverBmp = System.Threading.Tasks.Task
+                    Bitmap serverBmp = Task
                         .Run(() => _netClient.GetVietQrBitmapAsync(amount, tableName))
                         .GetAwaiter().GetResult();
 
@@ -469,7 +470,9 @@ namespace QuanLyCafe_Nhom8.GUI
                 BackColor = Theme.BgBoard,
                 BorderStyle = BorderStyle.FixedSingle,
                 SizeMode = PictureBoxSizeMode.Zoom
-     };            Button btnPrintBill = MakeButton("Xem & In hóa đơn", new Point(18, 434), new Size(276, 40), Theme.SlateBtn, btnPrintBill_Click);
+            };
+
+            Button btnPrintBill = MakeButton("Xem & In hóa đơn", new Point(18, 434), new Size(276, 40), Theme.SlateBtn, btnPrintBill_Click);
 
             Label lblMethod = new Label
             {
@@ -790,6 +793,11 @@ namespace QuanLyCafe_Nhom8.GUI
                     picVietQR.Image = new Bitmap(validQrBmp);
                 }
                 picBillQR.Image = validQrBmp;
+                billForm.FormClosed += (s, e) =>
+                {
+                    picBillQR.Image = null;
+                    validQrBmp?.Dispose();
+                };
 
                 Button btnPrintPdf = MakeButton(
                     "Xuất Máy In / Lưu File PDF",
