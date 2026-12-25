@@ -8,9 +8,16 @@ namespace CafeServer.DAL
 {
     public class ServerDataAdapter
     {
-        private readonly UserDAL _userDal = new UserDAL();
-        private readonly MenuDAL _menuDal = new MenuDAL();
-        private readonly PosServiceDAL _posDal = new PosServiceDAL();
+        private readonly UserDAL _userDal;
+        private readonly MenuDAL _menuDal;
+        private readonly PosServiceDAL _posDal;
+
+        public ServerDataAdapter(UserDAL userDal = null, MenuDAL menuDal = null, PosServiceDAL posDal = null)
+        {
+            _userDal = userDal ?? new UserDAL();
+            _menuDal = menuDal ?? new MenuDAL();
+            _posDal = posDal ?? new PosServiceDAL();
+        }
 
         public List<UserDTO> GetAllUsersDto()
         {

@@ -40,10 +40,10 @@ namespace CafeServer
         private static bool _tlsEnabled = false;
         private static X509Certificate2 _serverCertificate = null;
 
-        private static readonly UserDAL _userDal = new UserDAL();
-        private static readonly MenuDAL _menuDal = new MenuDAL();
-        private static readonly PosServiceDAL _posDal = new PosServiceDAL();
-        private static readonly ServerDataAdapter _adapter = new ServerDataAdapter();
+        private static UserDAL _userDal;
+        private static MenuDAL _menuDal;
+        private static PosServiceDAL _posDal;
+        private static ServerDataAdapter _adapter;
 
         static void Main(string[] args)
         {
@@ -53,15 +53,34 @@ namespace CafeServer
             Console.WriteLine("   COFFEE FEFA TCP/UDP SERVER - NHÓM 8 (UIT)     ");
             Console.WriteLine("=================================================");
 
-            // Kiểm tra kết nối SQL Server ngay khi khởi động
-            try
+            // Kiểm tra kết nối SQL Server ngay khi khởi động (sau khi đã hiển thị banner)
+            Console.WriteLine("[SQL] Đang kiểm tra kết nối SQL Server...");
+            if (DatabaseHelper.EnsureWorkingConnection(out string sqlSource, out string sqlErr))
             {
-                var tables = _posDal.GetAllTables();
-                Console.WriteLine($"[SQL] Kết nối CSDL CAFE thành công ({tables.Count} bàn/kênh).");
+                Console.WriteLine($"[SQL] Đã chọn SQL Server instance: {sqlSource}");
+                try
+                {
+                    _userDal = new UserDAL();
+                    _menuDal = new MenuDAL();
+                    _posDal = new PosServiceDAL();
+                    _adapter = new ServerDataAdapter(_userDal, _menuDal, _posDal);
+
+                    var tables = _posDal.GetAllTables();
+                    Console.WriteLine($"[SQL] Kết nối CSDL CAFE thành công ({tables.Count} bàn/kênh).");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[SQL ERROR] Không kết nối được SQL Server: {ex.Message}");
+                }
             }
-            catch (Exception ex)
+            else
             {
-                Console.WriteLine($"[SQL ERROR] Không kết nối được SQL Server: {ex.Message}");
+                Console.WriteLine($"[SQL ERROR] Không kết nối được SQL Server: {sqlErr}");
+                Console.WriteLine("[SQL HINT] Vui lòng kiểm tra dịch vụ SQL Server (MSSQLSERVER) hoặc khóa 'CafeDbConnection' trong CafeServer.exe.config.");
+                _userDal = new UserDAL();
+                _menuDal = new MenuDAL();
+                _posDal = new PosServiceDAL();
+                _adapter = new ServerDataAdapter(_userDal, _menuDal, _posDal);
             }
 
             // Khởi tạo cấu hình TLS/SSL cho kênh TCP 9000 từ biến môi trường (xem DOCS_ENV_SETUP.md)
@@ -77,7 +96,23 @@ namespace CafeServer
 
             // Chạy TCP Server đa luồng
             TcpListener listener = new TcpListener(IPAddress.Any, FramingHelper.DefaultTcpPort);
-            listener.Start();
+            try
+            {
+                listener.Start();
+            }
+            catch (SocketException ex)
+            {
+                Console.WriteLine($"[TCP ERROR] Không thể mở cổng {FramingHelper.DefaultTcpPort}: {ex.Message}");
+                Console.WriteLine("[TCP HINT] Có thể một tiến trình CafeServer khác hoặc ứng dụng khác đang chiếm cổng này.");
+                if (!Console.IsInputRedirected && Environment.UserInteractive)
+                {
+                    Console.WriteLine("Nhấn phím bất kỳ để thoát...");
+                    Console.ReadKey(true);
+                }
+                Environment.ExitCode = 1;
+                return;
+            }
+
             Console.WriteLine($"[TCP] Đang lắng nghe tại cổng {FramingHelper.DefaultTcpPort} (TLS: {(_tlsEnabled ? "BẬT - TLS 1.2" : "TẮT - Plaintext")})...");
             Console.WriteLine($"[UDP] Discovery đang lắng nghe tại cổng {FramingHelper.DefaultUdpPort}...\n");
 
@@ -90,7 +125,18 @@ namespace CafeServer
 
         private static async Task RunUdpDiscoveryAsync()
         {
-            using (UdpClient udp = new UdpClient(FramingHelper.DefaultUdpPort))
+            UdpClient udp = null;
+            try
+            {
+                udp = new UdpClient(FramingHelper.DefaultUdpPort);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[UDP WARN] Không thể mở cổng Discovery {FramingHelper.DefaultUdpPort}: {ex.Message}");
+                return;
+            }
+
+            using (udp)
             {
                 while (true)
                 {

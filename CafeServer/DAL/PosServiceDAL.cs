@@ -13,7 +13,14 @@ namespace CafeServer.DAL
         // Hàm khởi tạo: Tự động kiểm tra và bổ sung các kênh bán hàng (Mang về, Shopee, XanhSM, Grab) và cột PaymentMethod nếu DB cũ chưa có
         public PosServiceDAL()
         {
-            EnsureOrderChannelsAndColumnsSeeded();
+            try
+            {
+                EnsureOrderChannelsAndColumnsSeeded();
+            }
+            catch
+            {
+                // Bỏ qua nếu SQL tạm thời chưa sẵn sàng khi khởi tạo
+            }
         }
 
         // Tự động nâng cấp bảng Tables và Bills an toàn mà không cần xóa Database cũ
