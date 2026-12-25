@@ -39,8 +39,10 @@ namespace QuanLyCafe_Nhom8.Services
 
         public OfflineBillSyncDTO FindDraft(int tableId) => Drafts.FirstOrDefault(d => d.TableId == tableId);
 
-        public void AddItem(TableDTO table, ProductDTO product, int quantity, string username)
+        public void AddItem(TableDTO table, ProductDTO product, int quantity, string username, string note = "")
         {
+            note = (note ?? "").Trim();
+            if (note.Length > 255) throw new ArgumentException("Ghi chú tối đa 255 ký tự.");
             if (quantity < 1) throw new ArgumentOutOfRangeException(nameof(quantity));
             using (LockFiles())
             {
@@ -60,13 +62,14 @@ namespace QuanLyCafe_Nhom8.Services
                     drafts.Add(draft);
                 }
 
-                var item = draft.Items.FirstOrDefault(i => i.ProductId == product.ProductId && i.UnitPrice == product.Price);
+                var item = draft.Items.FirstOrDefault(i => i.ProductId == product.ProductId &&
+                    i.UnitPrice == product.Price && (i.Note ?? "") == note);
                 if (item == null)
                 {
                     draft.Items.Add(new OfflineBillItemDTO
                     {
                         ProductId = product.ProductId, ProductName = product.ProductName,
-                        UnitPrice = product.Price, Quantity = quantity
+                        UnitPrice = product.Price, Quantity = quantity, Note = note
                     });
                 }
                 else

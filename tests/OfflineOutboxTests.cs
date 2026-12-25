@@ -48,6 +48,23 @@ internal sealed class OfflineOutboxTests
         Check(Open().Drafts.Count == 0, "Empty draft persisted");
     }
 
+    private void NoteRoundTrip()
+    {
+        var store = Open();
+        store.AddItem(table, coffee, 1, "A", null);
+        store.AddItem(table, coffee, 1, "A", "  ");
+        store.AddItem(table, coffee, 1, "A", " Ít đá ");
+        store.AddItem(table, coffee, 2, "A", "Ít đá");
+        store.AddItem(table, coffee, 1, "A", "Không đường");
+        Reject<ArgumentException>(() => store.AddItem(table, coffee, 1, "A", new string('x', 256)));
+        var draft = Open().FindDraft(1);
+        Check(draft.Items.Count == 3 && draft.Items[0].Quantity == 2 && draft.Items[1].Quantity == 3,
+            "Only items with identical notes should merge");
+        store.Checkout(draft.ClientTxId, "A", "Cash", 120000);
+        var notes = Open().Pending.Single().Items.Select(i => i.Note);
+        Check(notes.SequenceEqual(new[] { "", "Ít đá", "Không đường" }), "Notes lost on checkout");
+    }
+
     private void CheckoutRecovery()
     {
         var store = Open();
@@ -117,7 +134,7 @@ internal sealed class OfflineOutboxTests
     private static int Main()
     {
         var test = new OfflineOutboxTests();
-        foreach (var run in new Action[] { test.DraftLifecycle, test.CheckoutRecovery, test.LegacyQueueAndAcknowledgements,
+        foreach (var run in new Action[] { test.DraftLifecycle, test.NoteRoundTrip, test.CheckoutRecovery, test.LegacyQueueAndAcknowledgements,
                                           test.CorruptQueue, test.ConcurrentEdits })
         {
             Directory.CreateDirectory(test.directory);

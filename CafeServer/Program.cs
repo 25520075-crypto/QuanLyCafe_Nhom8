@@ -482,8 +482,13 @@ namespace CafeServer
 
                     case MsgType.ADD_ITEM_REQ:
                         {
-                            int tableId = data["TableId"].Value<int>();
-                            if (!ExecuteWithTableLock(tableId, () => _posDal.AddItemToTable(tableId, data["ProductId"].Value<int>(), data["Quantity"].Value<int>())))
+                            int tableId = data["TableId"]?.Value<int>() ?? 0;
+                            int productId = data["ProductId"]?.Value<int>() ?? 0;
+                            int quantity = data["Quantity"]?.Value<int>() ?? 0;
+                            string note = (data["Note"]?.ToString() ?? "").Trim();
+                            if (tableId <= 0 || productId <= 0 || quantity <= 0 || note.Length > 255)
+                                return Fail(req.Type, "INVALID_PAYLOAD", "Kiểm tra bàn, món, số lượng và ghi chú (tối đa 255 ký tự).");
+                            if (!ExecuteWithTableLock(tableId, () => _posDal.AddItemToTable(tableId, productId, quantity, note)))
                                 return Fail(MsgType.TABLE_BUSY, "TABLE_BUSY", "Bàn đang được máy khác thao tác, vui lòng thử lại!");
 
                             await BroadcastAsync(new PacketMessage { Type = MsgType.TABLE_STATUS_CHANGED, PayloadJson = JsonConvert.SerializeObject(new { TableId = tableId }) });

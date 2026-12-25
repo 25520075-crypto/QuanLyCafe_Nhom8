@@ -448,6 +448,7 @@ namespace QuanLyCafe_Nhom8.GUI
             dt.Columns.Add("Đơn giá", typeof(decimal));
             dt.Columns.Add("Thành tiền", typeof(decimal));
             dt.Columns.Add("Trạng thái", typeof(string));
+            dt.Columns.Add("Ghi chú", typeof(string));
 
             var items = _orders?.FindDraft(tableId)?.Items;
             if (items != null)
@@ -455,7 +456,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 for (int i = 0; i < items.Count; i++)
                 {
                     OfflineBillItemDTO it = items[i];
-                    dt.Rows.Add(i + 1, it.ProductName, it.Quantity, it.UnitPrice, it.Quantity * it.UnitPrice, "Lưu tạm (Offline)");
+                    dt.Rows.Add(i + 1, it.ProductName, it.Quantity, it.UnitPrice, it.Quantity * it.UnitPrice, "Lưu tạm (Offline)", it.Note ?? "");
                 }
             }
 
@@ -473,6 +474,7 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             if (_currentChannel != channel)
             {
+                txtNote.Clear();
                 _selectedTableId = -1;
                 _selectedTableName = "";
                 lblSelectedTable.Text = "CHƯA CHỌN BÀN / ĐƠN";
@@ -606,6 +608,7 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             if ((sender as Button)?.Tag is TableDTO table)
             {
+                if (_selectedTableId != table.TableId) txtNote.Clear();
                 _selectedTableId = table.TableId;
                 _selectedTableName = table.TableName;
 
@@ -649,6 +652,13 @@ namespace QuanLyCafe_Nhom8.GUI
             lblSelectedTable.Text = $"{_selectedTableName.ToUpper()} ({status})";
             decimal oldTotal = FinalTotal;
             dgvBillDetails.DataSource = dt;
+            if (dgvBillDetails.Columns["Ghi chú"] != null)
+            {
+                var column = dgvBillDetails.Columns["Ghi chú"];
+                column.DefaultCellStyle.ForeColor = Theme.Red;
+                column.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+                dgvBillDetails.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+            }
             if (dgvBillDetails.Columns["BillDetailId"] != null)
             {
                 dgvBillDetails.Columns["BillDetailId"].Visible = false;
@@ -713,6 +723,7 @@ namespace QuanLyCafe_Nhom8.GUI
 
             int productId = Convert.ToInt32(cboProducts.SelectedValue);
             int quantity = Convert.ToInt32(nudQuantity.Value);
+            string note = txtNote.Text.Trim();
 
             int tableId = _selectedTableId;
             if (UsesLocalBill)
@@ -730,7 +741,11 @@ namespace QuanLyCafe_Nhom8.GUI
                 }
                 var product = _allProducts.FirstOrDefault(p => p.ProductId == productId);
                 if (product == null) return;
-                await EditLocalBillAsync(() => _orders.AddItem(table, product, quantity, _staffUsername));
+                await EditLocalBillAsync(() =>
+                {
+                    _orders.AddItem(table, product, quantity, _staffUsername, note);
+                    txtNote.Clear();
+                });
                 return;
             }
 
@@ -739,8 +754,9 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 if (btn != null) btn.Enabled = false;
                 _unconfirmedTables.Add(tableId);
-                await _netClient.AddItemToTableAsync(tableId, productId, quantity);
+                await _netClient.AddItemToTableAsync(tableId, productId, quantity, note);
                 if (IsDisposed) return;
+                if (_selectedTableId == tableId && txtNote.Text.Trim() == note) txtNote.Clear();
                 // Tránh mở giỏ mới nếu mất kết nối ngay sau khi thêm món thành công.
                 var table = _cachedTables.FirstOrDefault(t => t.TableId == tableId);
                 if (table != null) table.Status = "Có khách";
@@ -932,6 +948,7 @@ namespace QuanLyCafe_Nhom8.GUI
                     _tableDiscounts[targetTable.TableId] = discount;
                 }
 
+                txtNote.Clear();
                 _selectedTableId = targetTable.TableId;
                 _selectedTableName = targetTable.TableName;
                 await RefreshAllAsync();
@@ -965,6 +982,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 _approvedDiscountPercent = 0;
                 nudDiscount.Value = 0;
 
+                txtNote.Clear();
                 _selectedTableId = targetTable.TableId;
                 _selectedTableName = targetTable.TableName;
                 await RefreshAllAsync();

@@ -1,4 +1,4 @@
-﻿using Protocol;
+using Protocol;
 using QuanLyCafe_Nhom8.Services;
 using System;
 using System.Collections.Generic;
@@ -54,6 +54,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private Dictionary<Channel, Button> _mainTabButtons;
         private FlowLayoutPanel flpTables;
         private TextBox txtSearchProduct;
+        private TextBox txtNote;
         private ComboBox cboProducts;
         private ComboBox cboPaymentMethod;
         private NumericUpDown nudQuantity;
@@ -63,6 +64,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private Label lblTotalAmount;
         private PictureBox picVietQR;
         private FrmKDS _kdsForm;
+
         // ==================== CÁC HÀM TIỆN ÍCH GIAO DIỆN ====================
 
         private static Panel MakeCardPanel(Point loc, Size size)
@@ -146,7 +148,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 Cursor.Current = Cursors.WaitCursor;
 
                 // Chạy trên luồng nền để giao diện POS không bị khựng khi chờ CafeServer trả ảnh VietQR
-                Bitmap qrBmp = await System.Threading.Tasks.Task.Run(() => FetchQrServerFirst(amount, tableName));
+                Bitmap qrBmp = await Task.Run(() => FetchQrServerFirst(amount, tableName));
 
                 if (targetBox.IsDisposed || tableName != _selectedTableName || amount != FinalTotal)
                 {
@@ -178,7 +180,7 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 if (_netClient != null && _netClient.IsConnected)
                 {
-                    Bitmap serverBmp = System.Threading.Tasks.Task
+                    Bitmap serverBmp = Task
                         .Run(() => _netClient.GetVietQrBitmapAsync(amount, tableName))
                         .GetAwaiter().GetResult();
 
@@ -363,10 +365,27 @@ namespace QuanLyCafe_Nhom8.GUI
 
             Button btnAddItem = MakeButton("+ Thêm món", new Point(390, 75), new Size(110, 32), Theme.Green, btnAddItem_Click);
 
+            Label lblNote = new Label
+            {
+                Text = "Ghi chú:",
+                Font = Theme.Bold9,
+                ForeColor = Theme.Brown,
+                Location = new Point(15, 114),
+                AutoSize = true
+            };
+
+            txtNote = new TextBox
+            {
+                MaxLength = 255,
+                Location = new Point(88, 111),
+                Size = new Size(412, 26),
+                Font = Theme.Regular95
+            };
+
             dgvBillDetails = new DataGridView
             {
-                Location = new Point(15, 118),
-                Size = new Size(485, 385),
+                Location = new Point(15, 145),
+                Size = new Size(485, 358),
                 ReadOnly = true,
                 AllowUserToAddRows = false,
                 RowHeadersVisible = false,
@@ -426,7 +445,7 @@ namespace QuanLyCafe_Nhom8.GUI
             pnlCenter.Controls.AddRange(new Control[]
             {
                 lblSelectedTable, lblSearch, txtSearchProduct, cboProducts, nudQuantity,
-                btnAddItem, dgvBillDetails, btnSendKitchen, btnRemoveItem,
+                btnAddItem, lblNote, txtNote, dgvBillDetails, btnSendKitchen, btnRemoveItem,
                 lblDiscountTitle, nudDiscount, btnApplyDiscount, pnlTotalBox
             });
 
@@ -775,6 +794,11 @@ namespace QuanLyCafe_Nhom8.GUI
                     picVietQR.Image = new Bitmap(validQrBmp);
                 }
                 picBillQR.Image = validQrBmp;
+                billForm.FormClosed += (s, e) =>
+                {
+                    picBillQR.Image = null;
+                    validQrBmp?.Dispose();
+                };
 
                 Button btnPrintPdf = MakeButton(
                     "Xuất Máy In / Lưu File PDF",

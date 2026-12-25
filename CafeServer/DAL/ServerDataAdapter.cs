@@ -87,7 +87,8 @@ namespace CafeServer.DAL
                     ProductName = r["Tên món"].ToString(),
                     Quantity = Convert.ToInt32(r["SL"]),
                     UnitPrice = Convert.ToDecimal(r["Đơn giá"]),
-                    KitchenStatus = r["Trạng thái"].ToString()
+                    KitchenStatus = r["Trạng thái"].ToString(),
+                    Note = r["Ghi chú"].ToString()
                 });
             }
             return list;
@@ -106,7 +107,8 @@ namespace CafeServer.DAL
                     ProductName = r["Tên món cần pha"].ToString(),
                     Quantity = Convert.ToInt32(r["Số lượng"]),
                     OrderTime = r["Giờ gọi"].ToString(),
-                    KitchenStatus = r["Trạng thái"].ToString()
+                    KitchenStatus = r["Trạng thái"].ToString(),
+                    Note = r["Ghi chú"].ToString()
                 });
             }
             return list;

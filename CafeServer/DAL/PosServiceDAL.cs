@@ -33,6 +33,11 @@ namespace CafeServer.DAL
                     ALTER TABLE dbo.Bills ADD PaymentMethod NVARCHAR(50) NULL DEFAULT N'Tiền mặt';
                 END
 
+                IF COL_LENGTH('dbo.BillDetails', 'Note') IS NULL
+                BEGIN
+                    ALTER TABLE dbo.BillDetails ADD Note NVARCHAR(255) NOT NULL DEFAULT N'';
+                END
+
                 -- Tự động thêm các bàn Mua mang về nếu chưa có
                 IF NOT EXISTS (SELECT 1 FROM Tables WHERE TableName LIKE N'Mang về%')
                 BEGIN
@@ -163,7 +168,8 @@ namespace CafeServer.DAL
         {
             string query = @"
                 SELECT bd.BillDetailId, p.ProductName AS [Tên món], bd.Quantity AS [SL], bd.UnitPrice AS [Đơn giá], 
-                       (bd.Quantity * bd.UnitPrice) AS [Thành tiền], bd.KitchenStatus AS [Trạng thái]
+                       (bd.Quantity * bd.UnitPrice) AS [Thành tiền], bd.KitchenStatus AS [Trạng thái],
+                       ISNULL(bd.Note, N'') AS [Ghi chú]
                 FROM BillDetails bd
                 INNER JOIN Bills b ON bd.BillId = b.BillId
                 INNER JOIN Products p ON bd.ProductId = p.ProductId
@@ -172,8 +178,11 @@ namespace CafeServer.DAL
         }
 
         // Thêm món vào bàn với trạng thái ban đầu là 'Chờ xác nhận' (Order nháp để đọc lại cho khách trước khi gửi pha chế)
-        public void AddItemToTable(int tableId, int productId, int quantity)
+        public void AddItemToTable(int tableId, int productId, int quantity, string note = "")
         {
+            note = (note ?? "").Trim();
+            if (note.Length > 255) throw new ArgumentException("Ghi chú tối đa 255 ký tự.");
+
             using (SqlConnection conn = DatabaseHelper.GetConnection())
             {
                 conn.Open();
@@ -218,10 +227,16 @@ namespace CafeServer.DAL
 
                         // Kiểm tra xem món đó đã có ở trạng thái 'Chờ xác nhận' chưa, nếu có thì cộng dồn số lượng
                         int existingDraftDetailId = -1;
-                        using (SqlCommand cmdCheckItem = new SqlCommand("SELECT TOP 1 BillDetailId FROM BillDetails WHERE BillId = @BillId AND ProductId = @ProductId AND KitchenStatus = N'Chờ xác nhận'", conn, trans))
+                        using (SqlCommand cmdCheckItem = new SqlCommand(@"
+                            SELECT TOP 1 BillDetailId FROM BillDetails
+                            WHERE BillId = @BillId AND ProductId = @ProductId AND UnitPrice = @UnitPrice
+                              AND KitchenStatus = N'Chờ xác nhận'
+                              AND ISNULL(Note, N'') COLLATE Latin1_General_100_BIN2 = @Note", conn, trans))
                         {
                             cmdCheckItem.Parameters.AddWithValue("@BillId", billId);
                             cmdCheckItem.Parameters.AddWithValue("@ProductId", productId);
+                            cmdCheckItem.Parameters.AddWithValue("@UnitPrice", unitPrice);
+                            cmdCheckItem.Parameters.Add("@Note", SqlDbType.NVarChar, 255).Value = note;
                             object detailObj = cmdCheckItem.ExecuteScalar();
                             if (detailObj != null && detailObj != DBNull.Value)
                             {
@@ -240,12 +255,13 @@ namespace CafeServer.DAL
                         }
                         else
                         {
-                            using (SqlCommand cmdInsertDetail = new SqlCommand("INSERT INTO BillDetails (BillId, ProductId, Quantity, UnitPrice, KitchenStatus) VALUES (@BillId, @ProductId, @Quantity, @UnitPrice, N'Chờ xác nhận')", conn, trans))
+                            using (SqlCommand cmdInsertDetail = new SqlCommand("INSERT INTO BillDetails (BillId, ProductId, Quantity, UnitPrice, Note, KitchenStatus) VALUES (@BillId, @ProductId, @Quantity, @UnitPrice, @Note, N'Chờ xác nhận')", conn, trans))
                             {
                                 cmdInsertDetail.Parameters.AddWithValue("@BillId", billId);
                                 cmdInsertDetail.Parameters.AddWithValue("@ProductId", productId);
                                 cmdInsertDetail.Parameters.AddWithValue("@Quantity", quantity);
                                 cmdInsertDetail.Parameters.AddWithValue("@UnitPrice", unitPrice);
+                                cmdInsertDetail.Parameters.Add("@Note", SqlDbType.NVarChar, 255).Value = note;
                                 cmdInsertDetail.ExecuteNonQuery();
                             }
                         }
@@ -525,7 +541,8 @@ namespace CafeServer.DAL
         {
             string query = @"
                 SELECT bd.BillDetailId AS [Mã], t.TableName AS [Bàn / Đơn], p.ProductName AS [Tên món cần pha], 
-                       bd.Quantity AS [Số lượng], FORMAT(b.CheckInTime, 'HH:mm:ss') AS [Giờ gọi], bd.KitchenStatus AS [Trạng thái]
+                       bd.Quantity AS [Số lượng], FORMAT(b.CheckInTime, 'HH:mm:ss') AS [Giờ gọi], bd.KitchenStatus AS [Trạng thái],
+                       ISNULL(bd.Note, N'') AS [Ghi chú]
                 FROM BillDetails bd
                 INNER JOIN Bills b ON bd.BillId = b.BillId
                 INNER JOIN Tables t ON b.TableId = t.TableId
