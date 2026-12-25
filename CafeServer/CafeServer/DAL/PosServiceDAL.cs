@@ -384,3 +384,155 @@ namespace CafeServer.DAL
                 }
             }
         }
+        // Nghiệp vụ GỘP BÀN: Dồn toàn bộ món của bàn nguồn vào bàn đích (cả 2 bàn đều đang CÓ KHÁCH)
+        public void MergeOccupiedTables(int sourceTableId, int targetTableId)
+        {
+            using (SqlConnection conn = DatabaseHelper.GetConnection())
+            {
+                conn.Open();
+                using (SqlTransaction trans = conn.BeginTransaction())
+                {
+                    try
+                    {
+                        int sourceBillId = -1;
+                        int targetBillId = -1;
+
+                        using (SqlCommand cmdSource = new SqlCommand("SELECT TOP 1 BillId FROM Bills WHERE TableId = @TableId AND Status = 0", conn, trans))
+                        {
+                            cmdSource.Parameters.AddWithValue("@TableId", sourceTableId);
+                            object res = cmdSource.ExecuteScalar();
+                            if (res != null && res != DBNull.Value) sourceBillId = Convert.ToInt32(res);
+                        }
+
+                        using (SqlCommand cmdTarget = new SqlCommand("SELECT TOP 1 BillId FROM Bills WHERE TableId = @TableId AND Status = 0", conn, trans))
+                        {
+                            cmdTarget.Parameters.AddWithValue("@TableId", targetTableId);
+                            object res = cmdTarget.ExecuteScalar();
+                            if (res != null && res != DBNull.Value) targetBillId = Convert.ToInt32(res);
+                        }
+
+                        if (sourceBillId == -1 || targetBillId == -1) return;
+
+                        // Chuyển toàn bộ các dòng món sang hóa đơn của bàn đích
+                        using (SqlCommand cmdMoveDetails = new SqlCommand("UPDATE BillDetails SET BillId = @TargetBillId WHERE BillId = @SourceBillId", conn, trans))
+                        {
+                            cmdMoveDetails.Parameters.AddWithValue("@TargetBillId", targetBillId);
+                            cmdMoveDetails.Parameters.AddWithValue("@SourceBillId", sourceBillId);
+                            cmdMoveDetails.ExecuteNonQuery();
+                        }
+
+                        // Tính lại tổng tiền cho bàn đích
+                        using (SqlCommand cmdUpdateTargetTotal = new SqlCommand("UPDATE Bills SET TotalAmount = (SELECT ISNULL(SUM(Quantity * UnitPrice), 0) FROM BillDetails WHERE BillId = @TargetBillId) WHERE BillId = @TargetBillId", conn, trans))
+                        {
+                            cmdUpdateTargetTotal.Parameters.AddWithValue("@TargetBillId", targetBillId);
+                            cmdUpdateTargetTotal.ExecuteNonQuery();
+                        }
+
+                        // Xóa hóa đơn cũ của bàn nguồn và giải phóng bàn nguồn về 'Trống'
+                        using (SqlCommand cmdDeleteOldBill = new SqlCommand("DELETE FROM Bills WHERE BillId = @SourceBillId", conn, trans))
+                        {
+                            cmdDeleteOldBill.Parameters.AddWithValue("@SourceBillId", sourceBillId);
+                            cmdDeleteOldBill.ExecuteNonQuery();
+                        }
+
+                        using (SqlCommand cmdFreeSource = new SqlCommand("UPDATE Tables SET Status = N'Trống' WHERE TableId = @SourceTableId", conn, trans))
+                        {
+                            cmdFreeSource.Parameters.AddWithValue("@SourceTableId", sourceTableId);
+                            cmdFreeSource.ExecuteNonQuery();
+                        }
+
+                        trans.Commit();
+                    }
+                    catch
+                    {
+                        trans.Rollback();
+                        throw;
+                    }
+                }
+            }
+        }
+
+        // Chốt thanh toán hóa đơn, lưu phương thức thanh toán (Tiền mặt / Chuyển khoản / Shopee / Grab) và trả bàn về 'Trống'
+        public bool CheckoutTable(int tableId, int discountPercent, string paymentMethod, out decimal finalAmount)
+        {
+            finalAmount = 0;
+            using (SqlConnection conn = DatabaseHelper.GetConnection())
+            {
+                conn.Open();
+                using (SqlTransaction trans = conn.BeginTransaction())
+                {
+                    try
+                    {
+                        int billId = -1;
+                        using (SqlCommand cmdGetBill = new SqlCommand("SELECT TOP 1 BillId FROM Bills WHERE TableId = @TableId AND Status = 0", conn, trans))
+                        {
+                            cmdGetBill.Parameters.AddWithValue("@TableId", tableId);
+                            object obj = cmdGetBill.ExecuteScalar();
+                            if (obj == null || obj == DBNull.Value)
+                            {
+                                return false;
+                            }
+                            billId = Convert.ToInt32(obj);
+                        }
+
+                        decimal rawTotal = 0;
+                        using (SqlCommand cmdSum = new SqlCommand("SELECT ISNULL(SUM(Quantity * UnitPrice), 0) FROM BillDetails WHERE BillId = @BillId", conn, trans))
+                        {
+                            cmdSum.Parameters.AddWithValue("@BillId", billId);
+                            rawTotal = Convert.ToDecimal(cmdSum.ExecuteScalar());
+                        }
+
+                        finalAmount = rawTotal - (rawTotal * discountPercent / 100m);
+
+                        // Cập nhật trạng thái hóa đơn Status = 1 (Đã thanh toán) và lưu loại tiền thanh toán
+                        using (SqlCommand cmdCloseBill = new SqlCommand("UPDATE Bills SET CheckOutTime = GETDATE(), DiscountPercent = @Discount, TotalAmount = @FinalAmount, PaymentMethod = @Method, Status = 1 WHERE BillId = @BillId", conn, trans))
+                        {
+                            cmdCloseBill.Parameters.AddWithValue("@Discount", discountPercent);
+                            cmdCloseBill.Parameters.AddWithValue("@FinalAmount", finalAmount);
+                            cmdCloseBill.Parameters.AddWithValue("@Method", paymentMethod);
+                            cmdCloseBill.Parameters.AddWithValue("@BillId", billId);
+                            cmdCloseBill.ExecuteNonQuery();
+                        }
+
+                        // Giải phóng bàn về trạng thái 'Trống' sau khi khách thanh toán rời đi
+                        using (SqlCommand cmdFreeTable = new SqlCommand("UPDATE Tables SET Status = N'Trống' WHERE TableId = @TableId", conn, trans))
+                        {
+                            cmdFreeTable.Parameters.AddWithValue("@TableId", tableId);
+                            cmdFreeTable.ExecuteNonQuery();
+                        }
+
+                        trans.Commit();
+                        return true;
+                    }
+                    catch
+                    {
+                        trans.Rollback();
+                        throw;
+                    }
+                }
+            }
+        }
+
+        // Lấy danh sách món đã được bấm 'Gửi pha chế' để hiển thị trên màn hình KDS
+        public DataTable GetPendingKitchenItems()
+        {
+            string query = @"
+                SELECT bd.BillDetailId AS [Mã], t.TableName AS [Bàn / Đơn], p.ProductName AS [Tên món cần pha], 
+                       bd.Quantity AS [Số lượng], FORMAT(b.CheckInTime, 'HH:mm:ss') AS [Giờ gọi], bd.KitchenStatus AS [Trạng thái]
+                FROM BillDetails bd
+                INNER JOIN Bills b ON bd.BillId = b.BillId
+                INNER JOIN Tables t ON b.TableId = t.TableId
+                INNER JOIN Products p ON bd.ProductId = p.ProductId
+                WHERE b.Status = 0 AND bd.KitchenStatus = N'Chờ pha chế'
+                ORDER BY bd.BillDetailId ASC";
+            return DatabaseHelper.ExecuteQuery(query);
+        }
+
+        // Đánh dấu hoàn thành pha chế trên màn hình KDS
+        public void MarkKitchenItemDone(int billDetailId)
+        {
+            string query = "UPDATE BillDetails SET KitchenStatus = N'Đã phục vụ' WHERE BillDetailId = @Id";
+            DatabaseHelper.ExecuteNonQuery(query, new SqlParameter[] { new SqlParameter("@Id", billDetailId) });
+        }
+    }
+}
