@@ -129,78 +129,120 @@ namespace QuanLyCafe_Nhom8.GUI
             panel.ResumeLayout();
         }
 
-        /// <summary>
-        /// Hàm trả về trực tiếp Bitmap mã VietQR v2 từ SmartPaymentService
-        /// </summary>
-        private Bitmap LoadQrImageSafe(decimal amount, string tableName)
-        {
-            return FetchQrServerFirst(amount, tableName);
-        }
+        // Chỉ tái sử dụng ảnh của đúng bàn và đúng số tiền đang hiển thị.
+        private (int TableId, string Name, decimal Amount) _qrKey;
+        private (int TableId, string Name, decimal Amount) PaymentKey =>
+            (_selectedTableId, _selectedTableName, FinalTotal);
 
-        /// <summary>
-        /// Hàm nạp ảnh VietQR v2 trực tiếp vào PictureBox chỉ định
-        /// </summary>
-        private async void LoadQrImageSafe(PictureBox targetBox, decimal amount, string tableName)
+        private async Task<bool> EnsureQrAsync()
         {
-            if (targetBox == null) return;
+            var key = PaymentKey;
+            if (key.Amount <= 0 || key.TableId < 0) return false;
+            if (picVietQR.Image != null && _qrKey.Equals(key)) return true;
+
+            int revision = _qrRevision;
+            Bitmap bitmap = null;
             try
             {
-                Cursor.Current = Cursors.WaitCursor;
-
-                // Chạy trên luồng nền để giao diện POS không bị khựng khi chờ CafeServer trả ảnh VietQR
-                Bitmap qrBmp = await Task.Run(() => FetchQrServerFirst(amount, tableName));
-
-                if (targetBox.IsDisposed || tableName != _selectedTableName || amount != FinalTotal)
+                if (_netClient.IsConnected && !UsesLocalBill)
                 {
-                    qrBmp?.Dispose();
-                    return;
+                    try { bitmap = await _netClient.GetVietQrBitmapAsync(key.Amount, key.Name); }
+                    catch (Exception) { /* Thử phương án dự phòng phía POS ở dưới. */ }
                 }
-
-                Image oldImg = targetBox.Image;
-                targetBox.Image = qrBmp;
-                if (oldImg != null && !ReferenceEquals(oldImg, qrBmp))
+                if (IsDisposed || revision != _qrRevision) return false;
+                if (bitmap == null || bitmap.Width <= 100)
                 {
-                    oldImg.Dispose();
+                    bitmap?.Dispose();
+                    bitmap = null;
+                    bool offline = UsesLocalBill || !_netClient.IsConnected;
+                    bitmap = await Task.Run(() => offline
+                        ? SmartPaymentService.GetOfflineQrBitmap(key.Amount, key.Name)
+                        : SmartPaymentService.GetQrBitmap(key.Amount, key.Name));
                 }
-            }
-            catch (Exception ex)
-            {
-                ShowError("Lỗi tạo mã VietQR: " + ex.Message, "Lỗi VietQR");
+                if (IsDisposed || revision != _qrRevision || !key.Equals(PaymentKey)) return false;
+                var previous = picVietQR.Image;
+                picVietQR.Image = bitmap;
+                _qrKey = key;
+                bitmap = null; // PictureBox giữ ảnh cho đến khi hóa đơn thay đổi.
+                previous?.Dispose();
+                return true;
             }
             finally
             {
-                Cursor.Current = Cursors.Default;
+                bitmap?.Dispose();
             }
         }
 
-        // Ưu tiên gửi gói tin GET_VIETQR_REQ lên CafeServer; nếu Server lỗi thì tự lấy bản API v2 tại Client làm dự phòng
-        private Bitmap FetchQrServerFirst(decimal amount, string tableName)
+        private Label _connectionLabel;
+
+        private void UpdateConnectionLabel()
         {
-            try
+            var ms = _netClient.LastHeartbeatMs;
+            bool online = _netClient.IsConnected;
+            _connectionLabel.ForeColor = online ? Theme.GreenDark : Theme.Red;
+            _connectionLabel.Text = online
+                ? $"{_netClient.TransportLabel}  ·  {(ms.HasValue ? $"{ms} ms" : "Đang đo độ trễ")}\n{_netClient.ServerHost}:{_netClient.ServerPort}"
+                : "Chưa kết nối máy chủ";
+        }
+
+        private void ShowPendingOrders()
+        {
+            if (_orders == null) return;
+            // Chụp danh sách một lần vì đồng bộ có thể tiếp tục khi cửa sổ đang mở.
+            var snapshot = new List<OfflineBillSyncDTO>(_orders.Pending);
+            using (var dialog = new Form
             {
-                if (_netClient != null && _netClient.IsConnected)
+                Text = $"Hóa đơn chờ đồng bộ lúc {DateTime.Now:HH:mm:ss}  •  {snapshot.Count} đơn",
+                StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(850, 500),
+                MinimumSize = new Size(680, 420)
+            })
+            {
+                var grid = new DataGridView
                 {
-                    Bitmap serverBmp = Task
-                        .Run(() => _netClient.GetVietQrBitmapAsync(amount, tableName))
-                        .GetAwaiter().GetResult();
-
-                    if (serverBmp != null && serverBmp.Width > 100)
-                        return serverBmp;
-
-                    serverBmp?.Dispose();
+                    Dock = DockStyle.Fill, ReadOnly = true, MultiSelect = false,
+                    AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+                    SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                    RowHeadersVisible = false, BackgroundColor = Color.White,
+                    AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                    RowTemplate = { Height = 32 }, Font = Theme.Regular95
+                };
+                foreach (string title in new[] { "STT", "Bàn / Đơn", "Thời gian thu", "Thu ngân", "Hình thức", "Tổng tiền" })
+                    grid.Columns.Add(title, title);
+                grid.Columns[0].FillWeight = 35;
+                grid.Columns[2].FillWeight = 128;
+                foreach (DataGridViewColumn col in grid.Columns) col.SortMode = DataGridViewColumnSortMode.NotSortable;
+                foreach (var tx in snapshot)
+                {
+                    int i = grid.Rows.Add(grid.Rows.Count + 1, tx.TableName,
+                        tx.CheckOutTimeUtc.ToLocalTime().ToString("dd/MM/yyyy HH:mm"), tx.StaffUsername,
+                        tx.PaymentMethod, $"{tx.FinalAmount:N0} đ");
+                    grid.Rows[i].Tag = tx;
                 }
-            }
-            catch
-            {
-                // CafeServer lỗi mạng/Cloudflare -> tự động rớt xuống gọi SmartPaymentService tại Client
-            }
 
-            return SmartPaymentService.GetQrBitmap(amount, tableName);
-        }
-
-        private void ShowWarning(string message)
-        {
-            MessageBox.Show(this, message, "Thông báo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                var details = new TextBox
+                {
+                    Dock = DockStyle.Bottom, Height = 155, Multiline = true, ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical, Font = Theme.Regular10, BackColor = Theme.BgBoard
+                };
+                void ShowDetails()
+                {
+                    if (!(grid.CurrentRow?.Tag is OfflineBillSyncDTO tx)) return;
+                    var text = new StringBuilder();
+                    text.AppendLine($"Mã giao dịch   {tx.ClientTxId}");
+                    foreach (var item in tx.Items)
+                    {
+                        string note = string.IsNullOrWhiteSpace(item.Note) ? "" : $"   ({item.Note})";
+                        text.AppendLine($"{item.Quantity} × {item.ProductName}   ·   {item.UnitPrice:N0} đ/món{note}");
+                    }
+                    details.Text = text.ToString();
+                }
+                grid.SelectionChanged += (s, e) => ShowDetails();
+                dialog.Shown += (s, e) => ShowDetails();
+                dialog.Controls.Add(grid);
+                dialog.Controls.Add(details);
+                dialog.ShowDialog(this);
+            }
         }
 
         // ==================== DỰNG BỐ CỤC 3 CỘT MÀN HÌNH POS ====================
@@ -208,7 +250,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private void BuildModernPosInterface()
         {
             this.Text = "Hệ thống Quản lý Quán Cafe - COFFEE FEFA (Nhóm 8)";
-            this.Size = new Size(1350, 805);
+            this.ClientSize = new Size(1334, 802);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = Theme.BgMain;
             this.DoubleBuffered = true;
@@ -268,7 +310,7 @@ namespace QuanLyCafe_Nhom8.GUI
             pnlTopHeader.Controls.AddRange(new Control[] { lblBrand, btnOpenChat, btnOpenKDS, btnOpenMenu, btnOpenStats });
 
             // 2. CỘT TRÁI: KÊNH BÁN HÀNG & SƠ ĐỒ BÀN
-            Panel pnlLeft = MakeCardPanel(new Point(15, 72), new Size(455, 680));
+            Panel pnlLeft = MakeCardPanel(new Point(15, 14), new Size(455, 680));
 
             Label lblAreaTitle = new Label
             {
@@ -310,8 +352,8 @@ namespace QuanLyCafe_Nhom8.GUI
                 BackColor = Theme.BgBoard
             };
 
-            Button btnMoveTable = MakeButton("Chuyển bàn", new Point(12, 610), new Size(210, 48), Theme.SlateBtn, btnMoveTable_Click, Theme.Bold95);
-            Button btnMergeTable = MakeButton("Gộp bàn", new Point(233, 610), new Size(210, 48), Theme.BrownLight, btnMergeTable_Click, Theme.Bold95);
+            Button btnMoveTable = MakeButton("Chuyển bàn", new Point(12, 610), new Size(210, 48), Theme.SlateBtn, null, Theme.Bold95);
+            Button btnMergeTable = MakeButton("Gộp bàn", new Point(233, 610), new Size(210, 48), Theme.BrownLight, null, Theme.Bold95);
 
             pnlLeft.Controls.AddRange(new Control[]
             {
@@ -321,7 +363,7 @@ namespace QuanLyCafe_Nhom8.GUI
             });
 
             // 3. CỘT GIỮA: GỌI MÓN, DANH SÁCH MÓN & DUYỆT GIẢM GIÁ
-            Panel pnlCenter = MakeCardPanel(new Point(482, 72), new Size(515, 680));
+            Panel pnlCenter = MakeCardPanel(new Point(482, 14), new Size(515, 680));
 
             lblSelectedTable = new Label
             {
@@ -363,7 +405,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 Font = Theme.Regular10
             };
 
-            Button btnAddItem = MakeButton("+ Thêm món", new Point(390, 75), new Size(110, 32), Theme.Green, btnAddItem_Click);
+            Button btnAddItem = MakeButton("+ Thêm món", new Point(390, 75), new Size(110, 32), Theme.Green, null);
 
             Label lblNote = new Label
             {
@@ -407,8 +449,8 @@ namespace QuanLyCafe_Nhom8.GUI
             dgvBillDetails.DefaultCellStyle.SelectionBackColor = Color.FromArgb(245, 224, 206);
             dgvBillDetails.DefaultCellStyle.SelectionForeColor = Theme.Brown;
 
-            Button btnSendKitchen = MakeButton("GỬI PHA CHẾ", new Point(15, 512), new Size(485, 38), Theme.Blue, btnSendKitchen_Click);
-            Button btnRemoveItem = MakeButton("Hủy món", new Point(15, 558), new Size(205, 36), Theme.Red, btnRemoveItem_Click, Theme.Bold9);
+            Button btnSendKitchen = MakeButton("GỬI PHA CHẾ", new Point(15, 512), new Size(485, 38), Theme.Blue, null);
+            Button btnRemoveItem = MakeButton("Hủy món", new Point(15, 558), new Size(205, 36), Theme.Red, null, Theme.Bold9);
 
             Label lblDiscountTitle = new Label
             {
@@ -429,7 +471,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 Font = Theme.Regular10
             };
 
-            Button btnApplyDiscount = MakeButton("Áp dụng", new Point(372, 558), new Size(128, 36), Theme.BrownLight, btnApplyDiscount_Click, Theme.Bold9);
+            Button btnApplyDiscount = MakeButton("Áp dụng", new Point(372, 558), new Size(128, 36), Theme.BrownLight, null, Theme.Bold9);
 
             Panel pnlTotalBox = new Panel { Location = new Point(15, 604), Size = new Size(485, 58), BackColor = Theme.Brown };
             lblTotalAmount = new Label
@@ -450,7 +492,7 @@ namespace QuanLyCafe_Nhom8.GUI
             });
 
             // 4. CỘT PHẢI: VIETQR, IN HÓA ĐƠN & THANH TOÁN
-            Panel pnlRight = MakeCardPanel(new Point(1008, 72), new Size(312, 680));
+            Panel pnlRight = MakeCardPanel(new Point(1008, 14), new Size(312, 680));
 
             Label lblPayTitle = new Label
             {
@@ -500,7 +542,7 @@ namespace QuanLyCafe_Nhom8.GUI
             });
             cboPaymentMethod.SelectedIndex = 0;
 
-            Button btnConfirmPayment = MakeButton("XÁC NHẬN THANH TOÁN", new Point(18, 552), new Size(276, 58), Theme.Orange, btnConfirmPayment_Click, Theme.Bold10);
+            Button btnConfirmPayment = MakeButton("XÁC NHẬN THANH TOÁN", new Point(18, 552), new Size(276, 58), Theme.Orange, null, Theme.Bold10);
 
             pnlRight.Controls.AddRange(new Control[]
             {
@@ -508,7 +550,30 @@ namespace QuanLyCafe_Nhom8.GUI
                 lblMethod, cboPaymentMethod, btnConfirmPayment
             });
 
-            this.Controls.AddRange(new Control[] { pnlTopHeader, pnlLeft, pnlCenter, pnlRight });
+            BindBillAction(btnMoveTable, () => TransferTableAsync(true));
+            BindBillAction(btnMergeTable, () => TransferTableAsync(false));
+            BindBillAction(btnAddItem, AddItemAsync);
+            BindBillAction(btnSendKitchen, SendKitchenAsync);
+            BindBillAction(btnRemoveItem, RemoveItemAsync);
+            BindBillAction(btnApplyDiscount, ApplyDiscountAsync);
+            BindBillAction(btnConfirmPayment, ConfirmPaymentAsync);
+
+            _connectionLabel = new Label
+            {
+                Location = new Point(18, 618), Size = new Size(276, 50),
+                Font = Theme.Bold9, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleCenter
+            };
+            pnlRight.Controls.Add(_connectionLabel);
+            if (components == null) components = new System.ComponentModel.Container();
+            var clock = new Timer(components) { Interval = 2000 };
+            clock.Tick += (s, e) => UpdateConnectionLabel();
+            UpdateConnectionLabel();
+            clock.Start();
+
+            // Phần nội dung cuộn riêng, thanh trạng thái không che nút thu tiền.
+            var body = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            body.Controls.AddRange(new Control[] { pnlLeft, pnlCenter, pnlRight });
+            this.Controls.AddRange(new Control[] { body, pnlTopHeader });
         }
 
         // ==================== CÁC HỘP THOẠI (DIALOGS & IN ẤN) ====================
@@ -635,6 +700,9 @@ namespace QuanLyCafe_Nhom8.GUI
                 void SwitchModalTab(Channel ch)
                 {
                     modalChannel = ch;
+                    chosenTable = null;
+                    btnConfirmPick.Enabled = false;
+                    lblPickedStatus.Text = "Chưa chọn bàn đích nào";
                     renderModalCards();
                 }
 
@@ -655,7 +723,7 @@ namespace QuanLyCafe_Nhom8.GUI
                         if (t.TableId == _selectedTableId || _orders?.FindDraft(t.TableId) != null) continue;
 
                         bool isEmpty = t.Status == StatusEmpty;
-                        bool isSelectable = isMoveToEmptyMode ? isEmpty : !isEmpty;
+                        bool isSelectable = isMoveToEmptyMode ? isEmpty : t.Status == "Có khách";
                         bool isTicked = chosenTable != null && chosenTable.TableId == t.TableId;
 
                         string cardText = isTicked
@@ -748,12 +816,12 @@ namespace QuanLyCafe_Nhom8.GUI
             sb.AppendLine($"Giảm giá          : {_approvedDiscountPercent}%");
             sb.AppendLine($"TỔNG THANH TOÁN   : {FinalTotal:N0} VNĐ");
             sb.AppendLine("==========================================");
-            sb.AppendLine("    Quét mã VietQR bên dưới để thanh toán:");
             return sb.ToString();
         }
 
         private void ShowReceiptPreviewDialog(string receiptContent)
         {
+            int revision = _qrRevision;
             using (Form billForm = new Form())
             {
                 billForm.Text = $"Phiếu Tính Tiền - {_selectedTableName}";
@@ -785,28 +853,25 @@ namespace QuanLyCafe_Nhom8.GUI
                     BorderStyle = BorderStyle.FixedSingle
                 };
 
-                Bitmap validQrBmp = (picVietQR.Image != null && picVietQR.Image != picVietQR.ErrorImage && picVietQR.Image.Width > 100)
-                    ? new Bitmap(picVietQR.Image)
-                    : LoadQrImageSafe(FinalTotal, _selectedTableName);
-
-                if (picVietQR.Image == null || picVietQR.Image == picVietQR.ErrorImage)
+                var status = new Label
                 {
-                    picVietQR.Image = new Bitmap(validQrBmp);
-                }
-                picBillQR.Image = validQrBmp;
-                billForm.FormClosed += (s, e) =>
-                {
-                    picBillQR.Image = null;
-                    validQrBmp?.Dispose();
+                    Location = new Point(20, lblReceiptText.PreferredHeight + 22),
+                    Size = new Size(370, 26),
+                    ForeColor = Theme.SlateBtn,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Text = FinalTotal > 0 ? "Đang tạo VietQR… Có thể in ngay không kèm mã." : "Hóa đơn không cần thanh toán."
                 };
+                picBillQR.Top = status.Bottom + 4;
+                picBillQR.Visible = false;
 
                 Button btnPrintPdf = MakeButton(
                     "Xuất Máy In / Lưu File PDF",
-                    new Point(65, lblReceiptText.PreferredHeight + 310),
-                    new Size(280, 42),
+                    Point.Empty,
+                    new Size(280, 44),
                     Theme.Blue,
                     (s2, e2) =>
                     {
+                        if (revision != _qrRevision) return;
                         using (PrintDocument pd = new PrintDocument())
                         {
                             pd.PrintPage += (senderPrint, args) =>
@@ -823,18 +888,45 @@ namespace QuanLyCafe_Nhom8.GUI
 
                             using (PrintDialog pDialog = new PrintDialog { Document = pd })
                             {
-                                if (pDialog.ShowDialog(billForm) == DialogResult.OK)
+                                if (pDialog.ShowDialog(billForm) == DialogResult.OK && revision == _qrRevision)
                                 {
-                                    pd.Print();
+                                    try { pd.Print(); }
+                                    catch (Exception ex) { ShowError("Không in được phiếu. " + ex.Message); }
                                 }
                             }
                         }
                     },
                     Theme.Bold10);
 
-                pnlReceipt.Controls.AddRange(new Control[] { lblReceiptText, picBillQR, btnPrintPdf });
+                btnPrintPdf.Dock = DockStyle.Bottom;
+                pnlReceipt.Controls.AddRange(new Control[] { lblReceiptText, picBillQR, status });
                 billForm.Controls.Add(pnlReceipt);
-                billForm.ShowDialog(this);
+                billForm.Controls.Add(btnPrintPdf);
+                billForm.Shown += async (s, e) =>
+                {
+                    if (FinalTotal <= 0) return;
+                    try
+                    {
+                        bool ready = await EnsureQrAsync();
+                        if (!ready || !billForm.Visible || revision != _qrRevision) return;
+                        picBillQR.Image = new Bitmap(picVietQR.Image);
+                        status.Text = "Quét mã VietQR bên dưới để thanh toán";
+                        picBillQR.Visible = true;
+                    }
+                    catch (Exception)
+                    {
+                        if (billForm.Visible) status.Text = "Không tải được VietQR. Vẫn có thể in phiếu.";
+                    }
+                };
+                _receiptPreview = billForm;
+                try { billForm.ShowDialog(this); }
+                finally
+                {
+                    _receiptPreview = null;
+                    picBillQR.Image?.Dispose();
+                }
+                if (!IsDisposed && revision != _qrRevision)
+                    Warn("Hóa đơn đã thay đổi. Hãy xem lại phiếu trước khi in.");
             }
         }
 

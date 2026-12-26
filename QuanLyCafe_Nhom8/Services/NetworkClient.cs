@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Configuration;
 using System.Data;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
@@ -53,6 +54,9 @@ namespace QuanLyCafe_Nhom8.Services
         private bool _isStarted = false;
         private bool _exitHooked = false;
         private long _lastActivityTicksUtc = DateTime.UtcNow.Ticks;
+        private readonly Stopwatch _heartbeatTimer = new Stopwatch();
+        private string _pingRequestId;
+        private long? _lastHeartbeatMs;
 
         // Đọc IP Azure VM từ App.config (để trống nếu muốn tự dò UDP trong LAN)
         public string ConfiguredServerIp { get; set; } =
@@ -75,6 +79,32 @@ namespace QuanLyCafe_Nhom8.Services
                 var s = _readyStream;
                 return s != null && ReferenceEquals(s, _stream) && c?.Client?.Connected == true;
             }
+        }
+
+        public string TransportLabel
+        {
+            get
+            {
+                lock (_lifecycleLock)
+                {
+                    if (!IsConnected) return "Ngoại tuyến";
+                    if (!(_readyStream is SslStream tls)) return "TCP thường";
+                    return tls.SslProtocol == SslProtocols.Tls12 ? "TLS 1.2" : tls.SslProtocol.ToString();
+                }
+            }
+        }
+
+        public long? LastHeartbeatMs
+        {
+            get { lock (_lifecycleLock) return IsConnected ? _lastHeartbeatMs : null; }
+        }
+
+        // Gọi khi đang giữ _lifecycleLock để không dùng lại độ trễ của phiên cũ.
+        private void ResetHeartbeat()
+        {
+            _pingRequestId = null;
+            _lastHeartbeatMs = null;
+            _heartbeatTimer.Reset();
         }
 
         public event Action<MsgType, string> OnServerEventReceived;
@@ -132,6 +162,7 @@ namespace QuanLyCafe_Nhom8.Services
                 clientToClose = _tcpClient;
                 streamToClose = _stream;
                 _readyStream = null;
+                ResetHeartbeat();
                 _tcpClient = null;
                 _stream = null;
                 FailAllPendingRequests("Ứng dụng đang đóng kết nối.");
@@ -331,8 +362,7 @@ namespace QuanLyCafe_Nhom8.Services
             }
 
             if (!ReferenceEquals(_readyStream, newStream)) return false;
-            string modeLabel = UseTls ? "TLS 1.2" : "Plaintext";
-            OnConnectionStateChanged?.Invoke(true, $"Đã kết nối TCP/{modeLabel} ({ServerHost}:{ServerPort})");
+            OnConnectionStateChanged?.Invoke(true, $"Đã kết nối {TransportLabel} ({ServerHost}:{ServerPort})");
             return true;
         }
 
@@ -353,6 +383,7 @@ namespace QuanLyCafe_Nhom8.Services
                 if (stream == null || !ReferenceEquals(_stream, stream)) return;
                 client = _tcpClient;
                 _readyStream = null;
+                ResetHeartbeat();
                 _stream = null;
                 _tcpClient = null;
                 FailAllPendingRequests("Mất kết nối tới CafeServer.");
@@ -427,6 +458,16 @@ namespace QuanLyCafe_Nhom8.Services
                 // Không chuyển lệnh đã xếp hàng của phiên cũ sang phiên kết nối mới.
                 if (stream == null || !ReferenceEquals(stream, _stream))
                     throw new IOException("Chưa kết nối tới CafeServer.");
+                if (packet.Type == MsgType.PING)
+                {
+                    lock (_lifecycleLock)
+                    {
+                        if (!ReferenceEquals(stream, _readyStream)) return;
+                        if (_pingRequestId != null) _lastHeartbeatMs = null;
+                        _pingRequestId = packet.RequestId;
+                        _heartbeatTimer.Restart();
+                    }
+                }
                 await FramingHelper.SendPacketAsync(stream, packet).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is ObjectDisposedException || ex is SocketException)
@@ -449,7 +490,20 @@ namespace QuanLyCafe_Nhom8.Services
                     if (packet == null) break; // Server đóng kết nối gọn (TCP FIN)
 
                     Interlocked.Exchange(ref _lastActivityTicksUtc, DateTime.UtcNow.Ticks);
-                    if (packet.Type == MsgType.PONG) continue;
+                    if (packet.Type == MsgType.PONG)
+                    {
+                        lock (_lifecycleLock)
+                        {
+                            if (ReferenceEquals(stream, _readyStream) &&
+                                _pingRequestId != null && packet.RequestId == _pingRequestId)
+                            {
+                                _heartbeatTimer.Stop();
+                                _lastHeartbeatMs = packet.Success ? _heartbeatTimer.ElapsedMilliseconds : (long?)null;
+                                _pingRequestId = null;
+                            }
+                        }
+                        continue;
+                    }
 
                     // Nếu là phản hồi của 1 Request đang chờ -> trả về đúng TaskCompletionSource
                     if (!string.IsNullOrEmpty(packet.RequestId) &&

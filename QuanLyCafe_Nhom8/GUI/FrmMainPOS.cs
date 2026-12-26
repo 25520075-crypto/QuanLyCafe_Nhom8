@@ -20,12 +20,14 @@ namespace QuanLyCafe_Nhom8.GUI
         private readonly NetworkClient _netClient = NetworkClient.Instance;
         private List<ProductDTO> _allProducts = new List<ProductDTO>();
         private List<TableDTO> _cachedTables = new List<TableDTO>();
-        private readonly Dictionary<int, int> _tableDiscounts = new Dictionary<int, int>();
+        private readonly Dictionary<int, (int Percent, int[] DetailIds)> _tableDiscounts =
+            new Dictionary<int, (int, int[])>();
 
         private readonly string _staffUsername;
         private OfflineOutboxService _orders;
         private int _billVersion;
-        private bool _paymentInProgress;
+        private readonly List<Button> _billButtons = new List<Button>();
+        private DataTable DisplayedBill => dgvBillDetails.DataSource as DataTable;
         private readonly HashSet<int> _unconfirmedTables = new HashSet<int>();
         private TableDTO SelectedTable => _cachedTables.FirstOrDefault(t => t.TableId == _selectedTableId);
         private OfflineBillSyncDTO SelectedDraft => _orders?.FindDraft(_selectedTableId);
@@ -44,6 +46,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private Panel _pnlOfflineBanner;
         private Label _lblOfflineBanner;
         private Button _btnSyncNow;
+        private Button _btnPendingOrders;
 
         private DateTime _lastNetErrorShownUtc = DateTime.MinValue;
         private bool _isShowingNetError = false;
@@ -56,6 +59,7 @@ namespace QuanLyCafe_Nhom8.GUI
             InitializeComponent();
             BuildModernPosInterface();
             BuildOfflineStatusBanner();
+            FormClosed += (s, e) => InvalidatePaymentQr();
 
             _netClient.Start();
             _netClient.OnServerEventReceived += OnTcpServerEventReceived;
@@ -81,6 +85,7 @@ namespace QuanLyCafe_Nhom8.GUI
                 ForeColor = Color.White,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true,
                 Text = "⚠ CHẾ ĐỘ OFFLINE — Đang bán hàng bằng dữ liệu lưu tạm"
             };
 
@@ -106,9 +111,13 @@ namespace QuanLyCafe_Nhom8.GUI
             };
 
             _pnlOfflineBanner.Controls.Add(_lblOfflineBanner);
+            _btnPendingOrders = MakeButton("Xem hàng đợi", Point.Empty, new Size(145, 28),
+                Theme.HeaderBtn, (s, e) => ShowPendingOrders(), Theme.Bold9);
+            _btnPendingOrders.Dock = DockStyle.Right;
+            _pnlOfflineBanner.Controls.Add(_btnPendingOrders);
             _pnlOfflineBanner.Controls.Add(_btnSyncNow);
             this.Controls.Add(_pnlOfflineBanner);
-            _pnlOfflineBanner.BringToFront();
+            _pnlOfflineBanner.SendToBack();
         }
 
         private bool LoadOfflineOrders()
@@ -137,6 +146,8 @@ namespace QuanLyCafe_Nhom8.GUI
             _pnlOfflineBanner.BackColor = error || _isOfflineMode ? Theme.Red : Theme.SlateBtn;
             _btnSyncNow.Text = _isOfflineMode || pending == 0 ? "Tải lại dữ liệu" : "Đồng bộ ngay";
             _btnSyncNow.Enabled = !_isSyncingOutbox;
+            _btnPendingOrders.Visible = pending > 0;
+            UpdateConnectionLabel();
             string mode = _isOfflineMode ? "OFFLINE" : _isSyncingOutbox ? "Đang đồng bộ" : "Đã kết nối";
             string counts = _orders == null ? "Tạm khóa bán ngoại tuyến"
                 : $"{drafts} giỏ trên máy chưa thu tiền  |  {pending} hóa đơn chờ đồng bộ";
@@ -322,7 +333,7 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 if (this.IsDisposed || _isOfflineMode) return;
 
-                if (msgType == MsgType.TABLE_STATUS_CHANGED || msgType == MsgType.KDS_ITEM_DONE)
+                if (msgType == MsgType.TABLE_STATUS_CHANGED || msgType == MsgType.KDS_ITEM_DONE || msgType == MsgType.KDS_NEW_ORDER)
                 {
                     await RefreshAllAsync(reloadTablesFromDb: true);
                 }
@@ -397,25 +408,38 @@ namespace QuanLyCafe_Nhom8.GUI
             return Channel.DineIn;
         }
 
-        private bool IsItemSentToKitchen(DataGridViewRow row)
+        // Không cho hai thao tác ghi từ cùng một POS chạy chồng lên nhau.
+        private void BindBillAction(Button button, Func<Task> action)
         {
-            if (row == null) return false;
-
-            foreach (DataGridViewCell cell in row.Cells)
+            _billButtons.Add(button);
+            button.Click += async (s, e) =>
             {
-                if (cell.Value == null) continue;
-                if (cell.Value is bool isSentBool) return isSentBool;
+                if (!button.Enabled) return;
+                foreach (var control in _billButtons) control.Enabled = false;
+                try { await action(); }
+                catch (Exception ex)
+                {
+                    if (!IsDisposed) ShowError("Hãy tải lại hóa đơn để kiểm tra trước khi thử lại.\n" + ex.Message);
+                }
+                finally
+                {
+                    foreach (var control in _billButtons)
+                        if (!control.IsDisposed) control.Enabled = true;
+                }
+            };
+        }
 
-                string val = cell.Value.ToString().Trim().ToLowerInvariant();
-                if (val.Contains("nháp") || val.Contains("chưa gửi") || val.Contains("mới gọi") || val.Contains("chờ xác nhận") || val.Contains("offline"))
-                    return false;
+        private async Task<bool> CheckOnlineBillAsync(int tableId, DataTable expected, bool includeKitchenStatus = true)
+        {
+            if (IsDisposed || UsesLocalBill || tableId != _selectedTableId) return false;
+            var actual = await _netClient.GetBillDetailsByTableAsync(tableId);
+            if (IsDisposed || UsesLocalBill || tableId != _selectedTableId) return false;
+            if (PosBillRules.SameBill(expected, actual, includeKitchenStatus) &&
+                PosBillRules.SameBill(expected, DisplayedBill, includeKitchenStatus))
+                return true;
 
-                if (val.Contains("đã gửi") || val.Contains("chờ pha") || val.Contains("đang pha") ||
-                    val.Contains("đang làm") || val.Contains("hoàn thành") || val.Contains("đã xong") ||
-                    val.Contains("pha chế") || val.Contains("đã phục vụ"))
-                    return true;
-            }
-
+            await RefreshAllAsync();
+            if (!IsDisposed) Warn("Hóa đơn đã thay đổi. Thao tác đã dừng, vui lòng kiểm tra lại.");
             return false;
         }
 
@@ -426,7 +450,7 @@ namespace QuanLyCafe_Nhom8.GUI
             _currentRawTotal = 0;
             _approvedDiscountPercent = 0;
             nudDiscount.Value = 0;
-            ReplaceQrImage(null);
+            InvalidatePaymentQr();
             UpdateTotalDisplay();
         }
 
@@ -650,7 +674,8 @@ namespace QuanLyCafe_Nhom8.GUI
             var table = SelectedTable;
             string status = table == null ? "Giỏ trên máy" : DisplayStatus(table);
             lblSelectedTable.Text = $"{_selectedTableName.ToUpper()} ({status})";
-            decimal oldTotal = FinalTotal;
+            bool sameReceipt = PosBillRules.SameBill(DisplayedBill, dt, includeKitchenStatus: false);
+            int previousDiscount = _approvedDiscountPercent;
             dgvBillDetails.DataSource = dt;
             if (dgvBillDetails.Columns["Ghi chú"] != null)
             {
@@ -680,11 +705,16 @@ namespace QuanLyCafe_Nhom8.GUI
                 _currentRawTotal += Convert.ToDecimal(row["Thành tiền"]);
             }
 
-            if (!local && _currentRawTotal <= 0) _tableDiscounts.Remove(targetTableId);
-            _approvedDiscountPercent = !local && _tableDiscounts.TryGetValue(targetTableId, out int discount)
-                ? discount : 0;
+            _approvedDiscountPercent = 0;
+            if (!local && _tableDiscounts.TryGetValue(targetTableId, out var discount))
+            {
+                if (PosBillRules.HasApprovedItems(dt, discount.DetailIds))
+                    _approvedDiscountPercent = discount.Percent;
+                else
+                    _tableDiscounts.Remove(targetTableId);
+            }
+            if (!sameReceipt || previousDiscount != _approvedDiscountPercent) InvalidatePaymentQr();
             nudDiscount.Value = _approvedDiscountPercent;
-            if (FinalTotal != oldTotal) ReplaceQrImage(null);
             UpdateTotalDisplay();
         }
 
@@ -696,19 +726,20 @@ namespace QuanLyCafe_Nhom8.GUI
                 : $"TỔNG THANH TOÁN: {FinalTotal:N0} VNĐ{modeSuffix}";
         }
 
-        private void ReplaceQrImage(Image newImage)
+        private Form _receiptPreview;
+        private int _qrRevision;
+        private void InvalidatePaymentQr()
         {
+            ++_qrRevision;
+            if (_receiptPreview?.Visible == true) _receiptPreview.Close();
             Image old = picVietQR.Image;
-            picVietQR.Image = newImage;
-            if (old != null && !ReferenceEquals(old, newImage))
-            {
-                old.Dispose();
-            }
+            picVietQR.Image = null;
+            old?.Dispose();
         }
 
         // ==================== SỰ KIỆN NGHIỆP VỤ POS (ONLINE & OFFLINE-FIRST) ====================
 
-        private async void btnAddItem_Click(object sender, EventArgs e)
+        private async Task AddItemAsync()
         {
             if (_selectedTableId == -1)
             {
@@ -749,10 +780,8 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
-            Button btn = sender as Button;
             try
             {
-                if (btn != null) btn.Enabled = false;
                 _unconfirmedTables.Add(tableId);
                 await _netClient.AddItemToTableAsync(tableId, productId, quantity, note);
                 if (IsDisposed) return;
@@ -778,10 +807,6 @@ namespace QuanLyCafe_Nhom8.GUI
                 if (!IsDisposed)
                     Warn($"Chưa xác nhận được thao tác thêm món. Kiểm tra đơn trước khi thêm lại.\n{ex.Message}");
                 return;
-            }
-            finally
-            {
-                if (btn != null && !btn.IsDisposed) btn.Enabled = true;
             }
             await RefreshAllAsync();
         }
@@ -809,7 +834,7 @@ namespace QuanLyCafe_Nhom8.GUI
             await RefreshAllAsync(reloadTablesFromDb: false);
         }
 
-        private async void btnSendKitchen_Click(object sender, EventArgs e)
+        private async Task SendKitchenAsync()
         {
             if (UsesLocalBill)
             {
@@ -817,34 +842,19 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
             if (!EnsureHasBill("Chưa có món nào trong bàn để gửi pha chế!")) return;
-
-            Button btn = sender as Button;
-            try
-            {
-                if (btn != null) btn.Enabled = false;
-                int sentCount = await _netClient.SendTableOrderToKitchenAsync(_selectedTableId, _selectedTableName);
-                if (sentCount > 0)
-                {
-                    SmartPaymentService.PlaySuccessSound();
-                    await LoadBillForSelectedTableAsync();
-                    Info($"Đã đẩy {sentCount} món của [{_selectedTableName}] qua TCP Socket xuống màn hình Quầy Pha Chế!", "Đã gửi pha chế (TCP)");
-                }
-                else
-                {
-                    Info("Tất cả các món của bàn này đều đã được gửi pha chế trước đó!");
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowError("Lỗi khi gửi pha chế: " + ex.Message);
-            }
-            finally
-            {
-                if (btn != null && !btn.IsDisposed) btn.Enabled = true;
-            }
+            int tableId = _selectedTableId;
+            string tableName = _selectedTableName;
+            int sentCount = await _netClient.SendTableOrderToKitchenAsync(tableId, tableName);
+            if (IsDisposed) return;
+            if (tableId == _selectedTableId) await LoadBillForSelectedTableAsync();
+            if (IsDisposed) return;
+            if (sentCount > 0) SmartPaymentService.PlaySuccessSound();
+            Info(sentCount > 0
+                ? $"Đã gửi {sentCount} món của [{tableName}] xuống quầy pha chế."
+                : $"Không còn món chờ gửi tại [{tableName}].");
         }
 
-        private async void btnRemoveItem_Click(object sender, EventArgs e)
+        private async Task RemoveItemAsync()
         {
             if (_selectedTableId == -1 || dgvBillDetails.CurrentRow == null)
             {
@@ -863,7 +873,9 @@ namespace QuanLyCafe_Nhom8.GUI
 
             int tableId = _selectedTableId;
             string itemName = dgvBillDetails.CurrentRow.Cells["Tên món"].Value.ToString();
-            bool isSentToKitchen = IsItemSentToKitchen(dgvBillDetails.CurrentRow);
+            DataTable expected = DisplayedBill;
+            bool isSentToKitchen = Convert.ToString(dgvBillDetails.CurrentRow.Cells["Trạng thái"].Value).Trim()
+                != PosBillRules.DraftStatus;
             string managerName = "";
 
             if (isSentToKitchen)
@@ -874,23 +886,14 @@ namespace QuanLyCafe_Nhom8.GUI
                 managerName = approval.ManagerFullName;
             }
 
-            try
-            {
-                await _netClient.RemoveBillDetailItemAsync(billDetailId, _selectedTableId, _selectedTableName, itemName, isSentToKitchen, managerName);
-                await RefreshAllAsync();
-
-                if (isSentToKitchen)
-                {
-                    Info($"Đã hủy món [{itemName}] (Duyệt bởi Quản lý: {managerName}).\nCảnh báo hủy món đã được phát qua Kênh Chat Nội Bộ TCP!", "Đã hủy món");
-                }
-            }
-            catch (Exception ex)
-            {
-                ShowError("Lỗi khi hủy món: " + ex.Message);
-            }
+            if (!await CheckOnlineBillAsync(tableId, expected)) return;
+            await _netClient.RemoveBillDetailItemAsync(billDetailId, tableId, _selectedTableName, itemName, isSentToKitchen, managerName);
+            await RefreshAllAsync();
+            if (!IsDisposed && isSentToKitchen)
+                Info($"Đã hủy món [{itemName}] (Quản lý duyệt: {managerName}).", "Đã hủy món");
         }
 
-        private async void btnApplyDiscount_Click(object sender, EventArgs e)
+        private async Task ApplyDiscountAsync()
         {
             if (UsesLocalBill)
             {
@@ -905,11 +908,13 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 _approvedDiscountPercent = 0;
                 _tableDiscounts.Remove(_selectedTableId);
+                InvalidatePaymentQr();
                 UpdateTotalDisplay();
                 return;
             }
 
             int tableId = _selectedTableId;
+            DataTable expected = DisplayedBill;
             ManagerVerifyResponseDTO approval = await RequestManagerApprovalDialogAsync(
                 $"Giảm giá {requestedDiscount}% cho {_selectedTableName}");
             if (UsesLocalBill || tableId != _selectedTableId) return;
@@ -919,97 +924,96 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
+            if (!await CheckOnlineBillAsync(tableId, expected)) return;
+            InvalidatePaymentQr();
             _approvedDiscountPercent = requestedDiscount;
-            _tableDiscounts[_selectedTableId] = requestedDiscount;
+            nudDiscount.Value = requestedDiscount;
+            _tableDiscounts[tableId] = (requestedDiscount,
+                expected.Rows.Cast<DataRow>().Select(r => (int)r["BillDetailId"]).ToArray());
             UpdateTotalDisplay();
             Info($"Đã duyệt giảm giá {_approvedDiscountPercent}% bởi Quản lý: {approval.ManagerFullName}!", "Thành công");
         }
 
-        private async void btnMoveTable_Click(object sender, EventArgs e)
+        private async Task TransferTableAsync(bool move)
         {
+            string action = move ? "chuyển" : "gộp";
             if (UsesLocalBill)
             {
-                Warn("Không thể chuyển bàn cho giỏ ngoại tuyến.");
+                Warn($"Không thể {action} bàn cho giỏ ngoại tuyến.");
                 return;
             }
-            if (!EnsureHasBill("Vui lòng chọn bàn đang có khách cần chuyển đi!")) return;
+            if (!EnsureHasBill($"Vui lòng chọn bàn đang có khách cần {action}.")) return;
 
-            TableDTO targetTable = ShowVisualTableSelectorDialog(isMoveToEmptyMode: true);
-            if (targetTable == null || UsesLocalBill || _orders?.FindDraft(targetTable.TableId) != null) return;
+            int sourceId = _selectedTableId;
+            DataTable expected = DisplayedBill;
+            TableDTO choice = ShowVisualTableSelectorDialog(move);
+            if (choice == null || !await CheckOnlineBillAsync(sourceId, expected)) return;
 
-            try
+            // Sơ đồ khi vừa mở hộp thoại có thể đã cũ do máy khác gọi món trong lúc chọn bàn.
+            var tables = await _netClient.GetAllTablesAsync();
+            if (IsDisposed || UsesLocalBill || sourceId != _selectedTableId) return;
+            var source = tables.FirstOrDefault(t => t.TableId == sourceId);
+            var target = tables.FirstOrDefault(t => t.TableId == choice.TableId);
+            if (!PosBillRules.CanTransfer(source, target, move) ||
+                _orders?.FindDraft(choice.TableId) != null || !PosBillRules.SameBill(expected, DisplayedBill))
             {
-                int oldTableId = _selectedTableId;
-                await _netClient.MoveToEmptyTableAsync(oldTableId, targetTable.TableId);
-
-                if (_tableDiscounts.TryGetValue(oldTableId, out int discount))
-                {
-                    _tableDiscounts.Remove(oldTableId);
-                    _tableDiscounts[targetTable.TableId] = discount;
-                }
-
-                txtNote.Clear();
-                _selectedTableId = targetTable.TableId;
-                _selectedTableName = targetTable.TableName;
                 await RefreshAllAsync();
-                Info($"Đã chuyển sang [{_selectedTableName}] thành công!", "Chuyển bàn hoàn tất");
+                if (!IsDisposed) Warn("Bàn hoặc hóa đơn đã thay đổi. Vui lòng chọn lại bàn.");
+                return;
             }
-            catch (Exception ex)
+
+            bool hadDiscount = _tableDiscounts.TryGetValue(sourceId, out var discount);
+            if (move)
+                await _netClient.MoveToEmptyTableAsync(sourceId, target.TableId);
+            else
+                await _netClient.MergeOccupiedTablesAsync(sourceId, target.TableId);
+
+            if (IsDisposed) return;
+            _tableDiscounts.Remove(target.TableId);
+            if (move && hadDiscount)
+                _tableDiscounts[target.TableId] = discount;
+            _tableDiscounts.Remove(sourceId);
+
+            if (_selectedTableId == sourceId && !UsesLocalBill)
             {
-                ShowError("Lỗi khi chuyển bàn: " + ex.Message);
+                ClearDisplayedBill();
+                txtNote.Clear();
+                var channel = GetChannel(target.TableName);
+                if (channel != _currentChannel) await SwitchChannelTabAsync(channel);
+                _selectedTableId = target.TableId;
+                _selectedTableName = target.TableName;
             }
+            await RefreshAllAsync();
+            if (!IsDisposed) Info($"Đã {action} hóa đơn từ [{source.TableName}] sang [{target.TableName}].");
         }
 
-        private async void btnMergeTable_Click(object sender, EventArgs e)
+        private async void btnGenerateQR_Click(object sender, EventArgs e)
         {
-            if (UsesLocalBill)
-            {
-                Warn("Không thể gộp bàn cho giỏ ngoại tuyến.");
-                return;
-            }
-            if (!EnsureHasBill("Vui lòng chọn bàn đang có khách cần gộp!")) return;
-
-            TableDTO targetTable = ShowVisualTableSelectorDialog(isMoveToEmptyMode: false);
-            if (targetTable == null || UsesLocalBill || _orders?.FindDraft(targetTable.TableId) != null) return;
-
-            try
-            {
-                int sourceTableId = _selectedTableId;
-                await _netClient.MergeOccupiedTablesAsync(sourceTableId, targetTable.TableId);
-
-                _tableDiscounts.Remove(sourceTableId);
-                _tableDiscounts.Remove(targetTable.TableId);
-                _approvedDiscountPercent = 0;
-                nudDiscount.Value = 0;
-
-                txtNote.Clear();
-                _selectedTableId = targetTable.TableId;
-                _selectedTableName = targetTable.TableName;
-                await RefreshAllAsync();
-                Info($"Đã gộp chung hóa đơn vào [{_selectedTableName}] thành công!", "Gộp bàn hoàn tất");
-            }
-            catch (Exception ex)
-            {
-                ShowError("Lỗi khi gộp bàn: " + ex.Message);
-            }
-        }
-
-        private void btnGenerateQR_Click(object sender, EventArgs e)
-        {
-            if (_selectedTableId == -1)
-            {
-                ShowWarning("Vui lòng chọn bàn hoặc đơn hàng cần thanh toán!");
-                return;
-            }
+            if (!EnsureHasBill("Vui lòng chọn một hóa đơn để tạo mã QR.")) return;
             if (FinalTotal <= 0)
             {
-                ShowWarning("Bàn này chưa có món nào để tạo mã QR!");
+                Warn("Không cần tạo mã QR cho hóa đơn 0 đồng.");
                 return;
             }
-
-            cboPaymentMethod.SelectedItem = "Chuyển khoản QR";
-
-            LoadQrImageSafe(picVietQR, FinalTotal, _selectedTableName);
+            var button = (Button)sender;
+            button.Enabled = false;
+            button.Text = "Đang tạo VietQR…";
+            try
+            {
+                if (await EnsureQrAsync()) cboPaymentMethod.SelectedItem = "Chuyển khoản QR";
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed) ShowError("Không tạo được VietQR. " + ex.Message);
+            }
+            finally
+            {
+                if (!button.IsDisposed)
+                {
+                    button.Enabled = true;
+                    button.Text = "Tạo mã VietQR";
+                }
+            }
         }
 
         private async void btnPrintBill_Click(object sender, EventArgs e)
@@ -1021,13 +1025,11 @@ namespace QuanLyCafe_Nhom8.GUI
             {
                 if (btn != null) btn.Enabled = false;
                 string method = cboPaymentMethod.SelectedItem?.ToString() ?? "Tiền mặt";
-                int version = _billVersion;
-                DataTable dtItems = UsesLocalBill
-                    ? BuildOfflineBillDataTable(_selectedTableId)
-                    : await _netClient.GetBillDetailsByTableAsync(_selectedTableId);
-
-                if (IsDisposed || version != _billVersion) return;
-                string receiptContent = BuildReceiptText(dtItems, method);
+                int revision = _qrRevision;
+                DataTable items = DisplayedBill;
+                if (!UsesLocalBill && !await CheckOnlineBillAsync(_selectedTableId, items, includeKitchenStatus: false)) return;
+                if (IsDisposed || revision != _qrRevision) return;
+                string receiptContent = BuildReceiptText(items, method);
                 ShowReceiptPreviewDialog(receiptContent);
             }
             catch (Exception ex)
@@ -1040,54 +1042,56 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
-        private async void btnConfirmPayment_Click(object sender, EventArgs e)
+        private async Task ConfirmPaymentAsync()
         {
-            if (_paymentInProgress || !EnsureHasBill("Không có hóa đơn để thanh toán!")) return;
-            _paymentInProgress = true;
-            try
+            if (!EnsureHasBill("Không có hóa đơn để thanh toán!")) return;
+            string method = cboPaymentMethod.SelectedItem?.ToString() ?? "Tiền mặt";
+            decimal total = FinalTotal;
+            int tableId = _selectedTableId;
+            string tableName = _selectedTableName;
+            if (UsesLocalBill)
             {
-                string method = cboPaymentMethod.SelectedItem?.ToString() ?? "Tiền mặt";
-                decimal total = FinalTotal;
-                int tableId = _selectedTableId;
-                string tableName = _selectedTableName;
-                if (UsesLocalBill)
-                {
-                    await CheckoutOfflineAsync(method, total);
-                    return;
-                }
+                await CheckoutOfflineAsync(method, total);
+                return;
+            }
 
-                int version = _billVersion;
-                var confirm = MessageBox.Show(
-                    $"Xác nhận đã nhận đủ [{total:N0} VNĐ] cho [{tableName}]?\nHình thức: {method}",
-                    "Xác nhận thanh toán", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (confirm != DialogResult.Yes || IsDisposed) return;
-                if (UsesLocalBill || version != _billVersion || tableId != _selectedTableId || total != FinalTotal)
-                {
-                    Warn("Dữ liệu đã thay đổi. Vui lòng kiểm tra lại hóa đơn trước khi thu tiền.");
-                    return;
-                }
+            DataTable expected = DisplayedBill;
+            if (!PosBillRules.ReadyForCheckout(expected))
+            {
+                Warn("Còn món chưa gửi pha chế hoặc chưa rõ trạng thái. Hãy bấm GỬI PHA CHẾ và kiểm tra lại trước khi thu tiền.");
+                return;
+            }
+            int discount = _approvedDiscountPercent;
+            var confirm = MessageBox.Show(this,
+                $"Xác nhận đã nhận đủ [{total:N0} VNĐ] cho [{tableName}]?\nHình thức: {method}",
+                "Xác nhận thanh toán", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (confirm != DialogResult.Yes || IsDisposed) return;
+            if (!await CheckOnlineBillAsync(tableId, expected)) return;
+            if (discount != _approvedDiscountPercent || total != FinalTotal ||
+                method != cboPaymentMethod.SelectedItem?.ToString())
+            {
+                Warn("Thông tin thanh toán đã thay đổi. Vui lòng kiểm tra lại.");
+                return;
+            }
 
-                var res = await _netClient.CheckoutTableAsync(tableId, tableName, _approvedDiscountPercent, method);
-                if (IsDisposed) return;
-                if (!res.IsSuccess)
-                {
-                    Warn("Không thể hoàn tất thanh toán. Vui lòng kiểm tra lại trạng thái hóa đơn!");
-                    return;
-                }
-                _tableDiscounts.Remove(tableId);
-                if (tableId == _selectedTableId && !UsesLocalBill) ClearDisplayedBill();
-                await RefreshAllAsync();
-                SmartPaymentService.PlaySuccessSound();
-                Info($"Đã thanh toán {tableName}.\nSố tiền: {res.FinalAmount:N0} VNĐ\nHình thức: {method}", "Hoàn tất");
-            }
-            catch (Exception ex)
+            var res = await _netClient.CheckoutTableAsync(tableId, tableName, discount, method);
+            if (IsDisposed) return;
+            if (!res.IsSuccess)
             {
-                ShowError("Hãy kiểm tra lại trạng thái hóa đơn trước khi thu tiền lần nữa.\n" + ex.Message);
+                Warn("Không thể hoàn tất thanh toán. Vui lòng kiểm tra lại trạng thái hóa đơn!");
+                return;
             }
-            finally
+            _tableDiscounts.Remove(tableId);
+            if (tableId == _selectedTableId && !UsesLocalBill) ClearDisplayedBill();
+            await RefreshAllAsync();
+            if (IsDisposed) return;
+            if (res.FinalAmount != total)
             {
-                _paymentInProgress = false;
+                Warn($"Số tiền đã ghi nhận cho {tableName} là {res.FinalAmount:N0} VNĐ, khác với {total:N0} VNĐ vừa xác nhận. Hãy đối soát, không thu lần nữa.");
+                return;
             }
+            SmartPaymentService.PlaySuccessSound();
+            Info($"Đã thanh toán {tableName}.\nSố tiền: {res.FinalAmount:N0} VNĐ\nHình thức: {method}", "Hoàn tất");
         }
 
         private async Task CheckoutOfflineAsync(string method, decimal expectedTotal)

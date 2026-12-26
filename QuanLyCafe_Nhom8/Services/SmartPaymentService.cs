@@ -86,7 +86,17 @@ namespace QuanLyCafe_Nhom8.Services
                 // Mất Internet hoặc VietQR API lỗi -> chuyển ngay sang nhánh Offline bên dưới
             }
 
-            // NHÁNH DỰ PHÒNG OFFLINE: Tự sinh chuỗi EMVCo chuẩn Napas247 -> QRCoder vẽ QR quét thật 100%
+            return RenderLocalQr(roundedAmount, cleanInfo);
+        }
+
+        public static Bitmap GetOfflineQrBitmap(decimal amount, string tableName)
+        {
+            string table = string.IsNullOrWhiteSpace(tableName) ? "Ban Cafe" : tableName.Trim();
+            return RenderLocalQr(Convert.ToInt64(Math.Round(amount)), SanitizeTransferDescription($"Thanh toan {table}"));
+        }
+
+        private static Bitmap RenderLocalQr(long roundedAmount, string cleanInfo)
+        {
             string emvPayload = BuildNapas247Payload(roundedAmount, cleanInfo);
             using (Bitmap realQr = GenerateRealQrBitmap(emvPayload))
             {

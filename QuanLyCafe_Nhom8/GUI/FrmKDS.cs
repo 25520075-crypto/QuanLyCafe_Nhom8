@@ -16,7 +16,10 @@ namespace QuanLyCafe_Nhom8.GUI
         private Button btnRefresh;
         private Label lblCount;
         private Label lblTcpStatus;
-        private bool _isLoadingOrders = false;
+        private const string WaitColumn = "Chờ tại KDS";
+        private bool _isLoadingOrders;
+        private bool _reloadRequested;
+        private string _statusWarning;
 
         public FrmKDS()
         {
@@ -55,11 +58,10 @@ namespace QuanLyCafe_Nhom8.GUI
 
             lblTcpStatus = new Label
             {
-                Text = $"🟢 TCP Connected ({_netClient.ServerHost}:{_netClient.ServerPort}) ",
                 Font = new Font("Segoe UI", 9f, FontStyle.Italic),
-                ForeColor = Color.FromArgb(129, 199, 132),
                 Location = new Point(22, 38),
-                AutoSize = true
+                Size = new Size(690, 23),
+                AutoEllipsis = true
             };
 
             lblCount = new Label
@@ -81,6 +83,8 @@ namespace QuanLyCafe_Nhom8.GUI
                 Size = new Size(865, 395),
                 ReadOnly = true,
                 AllowUserToAddRows = false,
+                MultiSelect = false,
+                RowHeadersVisible = false,
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
                 BackgroundColor = Color.White,
                 BorderStyle = BorderStyle.None,
@@ -89,6 +93,25 @@ namespace QuanLyCafe_Nhom8.GUI
                 Font = new Font("Segoe UI", 10)
             };
             dgvPending.ColumnHeadersHeight = 40;
+            dgvPending.CellFormatting += (sender, e) =>
+            {
+                if (!(e.Value is DateTime firstSeenUtc)) return;
+                int minutes = (int)(DateTime.UtcNow - firstSeenUtc).TotalMinutes;
+                e.Value = minutes < 1 ? "< 1 phút" : $"{minutes} phút";
+                e.FormattingApplied = true;
+            };
+
+            // Chỉ cập nhật đồng hồ và độ trễ trên giao diện, không truy vấn định kỳ.
+            if (components == null) components = new System.ComponentModel.Container();
+            var clock = new Timer(components) { Interval = 10000 };
+            clock.Tick += (s, e) =>
+            {
+                UpdateConnectionLabel();
+                if (dgvPending.Columns.Contains(WaitColumn))
+                    dgvPending.InvalidateColumn(dgvPending.Columns[WaitColumn].Index);
+            };
+            UpdateConnectionLabel();
+            clock.Start();
 
             btnCompleteItem = new Button
             {
@@ -128,13 +151,14 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             if (this.IsDisposed || !this.IsHandleCreated) return;
 
-            if (msgType == MsgType.KDS_NEW_ORDER || msgType == MsgType.KDS_ITEM_DONE)
+            if (msgType == MsgType.KDS_NEW_ORDER || msgType == MsgType.KDS_ITEM_DONE ||
+                msgType == MsgType.TABLE_STATUS_CHANGED)
             {
                 this.BeginInvoke(new Action(async () =>
                 {
                     if (this.IsDisposed) return;
                     await LoadPendingOrdersAsync();
-                    if (msgType == MsgType.KDS_NEW_ORDER)
+                    if (!IsDisposed && msgType == MsgType.KDS_NEW_ORDER)
                     {
                         SmartPaymentService.PlaySuccessSound();
                     }
@@ -149,8 +173,8 @@ namespace QuanLyCafe_Nhom8.GUI
             this.BeginInvoke(new Action(async () =>
             {
                 if (this.IsDisposed) return;
-                lblTcpStatus.Text = connected ? $"🟢 {statusText}" : $"🟠 {statusText}";
-                lblTcpStatus.ForeColor = connected ? Color.FromArgb(129, 199, 132) : Color.FromArgb(255, 183, 77);
+                _statusWarning = connected ? null : statusText;
+                UpdateConnectionLabel();
                 if (connected)
                 {
                     await LoadPendingOrdersAsync();
@@ -158,39 +182,99 @@ namespace QuanLyCafe_Nhom8.GUI
             }));
         }
 
+        private void UpdateConnectionLabel()
+        {
+            var latency = _netClient.LastHeartbeatMs;
+            string ping = latency.HasValue ? $"   •   {latency} ms" : "";
+            lblTcpStatus.Text = _statusWarning ??
+                $"{_netClient.TransportLabel}   •   {_netClient.ServerHost}:{_netClient.ServerPort}{ping}";
+            lblTcpStatus.ForeColor = _statusWarning == null && _netClient.IsConnected
+                ? Color.FromArgb(129, 199, 132) : Color.FromArgb(255, 183, 77);
+        }
+
         private async Task LoadPendingOrdersAsync()
         {
-            if (_isLoadingOrders || this.IsDisposed) return;
+            if (IsDisposed) return;
+            if (_isLoadingOrders)
+            {
+                _reloadRequested = true;
+                return;
+            }
             _isLoadingOrders = true;
             try
             {
-                DataTable dt = await _netClient.GetPendingKitchenItemsAsync();
-                if (this.IsDisposed) return;
-
-                dgvPending.DataSource = dt;
-                if (dgvPending.Columns.Contains("Ghi chú"))
+                do
                 {
-                    var noteCol = dgvPending.Columns["Ghi chú"];
-                    noteCol.HeaderText = "Ghi chú";
-                    noteCol.DefaultCellStyle.ForeColor = Color.FromArgb(198, 40, 40);
-                    dgvPending.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
-                    noteCol.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+                    // Nhiều sự kiện trong lúc chờ TCP chỉ cần một lần tải tiếp theo.
+                    _reloadRequested = false;
+                    try
+                    {
+                        DataTable orders = await _netClient.GetPendingKitchenItemsAsync();
+                        if (IsDisposed) return;
+                        UpdatePendingGrid(orders);
+                        _statusWarning = null;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (IsDisposed) return;
+                        _statusWarning = $"Chưa cập nhật được KDS. {ex.Message}";
+                    }
+                    UpdateConnectionLabel();
                 }
-
-                lblCount.Text = $"Đang chờ: {dt.Rows.Count} món";
-            }
-            catch (Exception ex)
-            {
-                if (!this.IsDisposed)
-                {
-                    lblTcpStatus.Text = $"🟠 Mất kết nối đồng bộ KDS: {ex.Message}";
-                    lblTcpStatus.ForeColor = Color.FromArgb(255, 183, 77);
-                }
+                while (_reloadRequested);
             }
             finally
             {
                 _isLoadingOrders = false;
             }
+        }
+
+        private void UpdatePendingGrid(DataTable orders)
+        {
+            orders.PrimaryKey = new[] { orders.Columns["Mã"] };
+            var current = dgvPending.DataSource as DataTable;
+            if (current == null)
+            {
+                current = orders.Clone();
+                // Giờ gọi từ máy chủ là giờ mở hóa đơn, không phải lúc từng món tới quầy.
+                current.Columns.Add(WaitColumn, typeof(DateTime));
+                dgvPending.DataSource = current;
+                var cols = dgvPending.Columns;
+                cols["Mã"].Visible = false;
+                cols["Trạng thái"].Visible = false;
+                cols["Giờ gọi"].HeaderText = "Mở đơn";
+                cols["Số lượng"].HeaderText = "SL";
+                cols["Số lượng"].FillWeight = 40;
+                cols["Tên món cần pha"].FillWeight = 155;
+                cols["Ghi chú"].FillWeight = 165;
+                cols["Ghi chú"].DefaultCellStyle.ForeColor = Color.FromArgb(198, 40, 40);
+                cols["Ghi chú"].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+                cols[WaitColumn].ToolTipText = "Tính từ lần đầu món xuất hiện trên màn hình này. Mở lại KDS sẽ đếm lại.";
+                dgvPending.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+            }
+
+            // Cập nhật theo BillDetailId để giữ nguyên lựa chọn và thời gian khi chuyển bàn.
+            int? selected = dgvPending.CurrentRow?.Cells["Mã"].Value as int?;
+            var now = DateTime.UtcNow;
+            foreach (DataRow incoming in orders.Rows)
+            {
+                DataRow row = current.Rows.Find(incoming["Mã"]);
+                if (row == null)
+                {
+                    current.Rows.Add(incoming.ItemArray)[WaitColumn] = now;
+                    continue;
+                }
+                foreach (DataColumn col in orders.Columns)
+                {
+                    if (!Equals(row[col.ColumnName], incoming[col])) row[col.ColumnName] = incoming[col];
+                }
+            }
+            for (int i = current.Rows.Count - 1; i >= 0; i--)
+                if (!orders.Rows.Contains(current.Rows[i]["Mã"])) current.Rows.RemoveAt(i);
+
+            if (selected.HasValue && !orders.Rows.Contains(selected.Value))
+                dgvPending.CurrentCell = null;
+            lblCount.Text = $"Đang chờ: {current.Rows.Count} món";
         }
 
         private async void btnCompleteItem_Click(object sender, EventArgs e)

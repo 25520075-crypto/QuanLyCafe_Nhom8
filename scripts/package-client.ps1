@@ -13,7 +13,7 @@ $LanDir = Join-Path $DistRoot "CafeClient_LAN"
 function Find-MsBuild {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
-        $found = & $vswhere -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" 2>$null | Select-Object -First 1
+        $found = & $vswhere -latest -prerelease -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" 2>$null | Select-Object -First 1
         if ($found -and (Test-Path $found)) { return @{ Tool = $found; Args = @() } }
     }
     if (Get-Command dotnet -ErrorAction SilentlyContinue) {
@@ -26,6 +26,34 @@ function Find-MsBuild {
     throw "Không tìm thấy MSBuild (Visual Studio Build Tools hoặc dotnet SDK). Vui lòng mở Developer PowerShell hoặc build trực tiếp trong Visual Studio."
 }
 
+function New-ClientConfig([string]$TemplatePath, [string]$TargetPath) {
+    # Giữ các binding redirect do MSBuild tạo, chỉ thay cấu hình theo môi trường.
+    $config = [xml]::new()
+    $config.Load((Join-Path $ClientOut "QuanLyCafe_Nhom8.exe.config"))
+    $template = [xml]::new()
+    $template.Load($TemplatePath)
+    $defaults = $template.SelectSingleNode("/configuration/appSettings")
+    if (-not $defaults) { throw "Thiếu appSettings trong $TemplatePath" }
+
+    $settings = $config.ImportNode($defaults, $true)
+    if (Test-Path -LiteralPath $TargetPath -PathType Leaf) {
+        $existing = [xml]::new()
+        $existing.Load($TargetPath)
+        $saved = $existing.SelectSingleNode("/configuration/appSettings")
+        if ($saved) {
+            $settings = $config.ImportNode($saved, $true)
+            $keys = @($saved.SelectNodes("add") | ForEach-Object { $_.GetAttribute("key") })
+            foreach ($entry in $defaults.SelectNodes("add")) {
+                if ($keys -notcontains $entry.GetAttribute("key")) {
+                    [void]$settings.AppendChild($config.ImportNode($entry, $true))
+                }
+            }
+        }
+    }
+    [void]$config.DocumentElement.ReplaceChild($settings, $config.SelectSingleNode("/configuration/appSettings"))
+    return $config
+}
+
 $mb = Find-MsBuild
 Write-Host "[BUILD] Sử dụng: $($mb.Tool) $($mb.Args -join ' ')" -ForegroundColor Cyan
 
@@ -35,26 +63,42 @@ if ($LASTEXITCODE -ne 0) {
     throw "Build QuanLyCafe_Nhom8 ($Configuration) thất bại với mã lỗi $LASTEXITCODE."
 }
 
-if (-not (Test-Path (Join-Path $ClientOut "QuanLyCafe_Nhom8.exe"))) {
-    throw "Không tìm thấy file output tại $ClientOut\QuanLyCafe_Nhom8.exe"
+foreach ($name in "QuanLyCafe_Nhom8.exe", "QuanLyCafe_Nhom8.exe.config", "QRCoder.dll", "Protocol.dll", "Newtonsoft.Json.dll") {
+    if (-not (Test-Path -LiteralPath (Join-Path $ClientOut $name) -PathType Leaf)) {
+        throw "Không tìm thấy $name trong $ClientOut"
+    }
 }
 
-foreach ($dir in @($AzureDir, $LanDir)) {
-    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    Copy-Item -Path (Join-Path $ClientOut "*") -Destination $dir -Recurse -Force
-    Get-ChildItem -Path $dir -Filter "*.pdb" -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
+$binaries = Get-ChildItem -LiteralPath $ClientOut -File | Where-Object {
+    $_.Name -eq "QuanLyCafe_Nhom8.exe" -or $_.Extension -eq ".dll"
+}
+$targets = @(
+    @{ Directory = $AzureDir; Profile = "azure" }
+    @{ Directory = $LanDir; Profile = "lan" }
+)
+
+# Kiểm tra cả hai cấu hình trước khi ghi đè bất kỳ bản phát hành nào.
+foreach ($target in $targets) {
+    $dir = $target.Directory
+    $target.ConfigPath = Join-Path $dir "QuanLyCafe_Nhom8.exe.config"
+    $paths = @($DistRoot, $dir, $target.ConfigPath) + @($binaries | ForEach-Object { Join-Path $dir $_.Name })
+    foreach ($path in $paths) {
+        if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Đường dẫn đóng gói là liên kết. Hãy kiểm tra $path"
+        }
+    }
+    $sample = Join-Path $RepoRoot "QuanLyCafe_Nhom8\App.config.$($target.Profile).example"
+    $target.Config = New-ClientConfig -TemplatePath $sample -TargetPath $target.ConfigPath
+}
+foreach ($target in $targets) {
+    New-Item -ItemType Directory -Path $target.Directory -Force | Out-Null
+    Copy-Item -LiteralPath $binaries.FullName -Destination $target.Directory -Force
+    $target.Config.Save($target.ConfigPath)
 }
 
-Copy-Item -Path (Join-Path $RepoRoot "QuanLyCafe_Nhom8\App.config.azure.example") -Destination (Join-Path $AzureDir "QuanLyCafe_Nhom8.exe.config") -Force
-Copy-Item -Path (Join-Path $RepoRoot "QuanLyCafe_Nhom8\App.config.lan.example") -Destination (Join-Path $LanDir "QuanLyCafe_Nhom8.exe.config") -Force
-
 Write-Host ""
-Write-Host "[OK] Đã đóng gói 2 bản CafeClient ($Configuration):" -ForegroundColor Green
-Write-Host "  - Azure VM (20.6.131.22:9000, TLS): $AzureDir"
-Write-Host "  - LAN (UDP Discovery 9001, TLS)   : $LanDir"
-Write-Host ""
-Write-Host "LƯU Ý TRƯỚC KHI CHẠY DEMO:" -ForegroundColor Yellow
-Write-Host "  1. Điền giá trị TlsCertThumbprint trong QuanLyCafe_Nhom8.exe.config nếu dùng chứng chỉ self-signed."
-Write-Host "  2. Nếu test tạm chế độ plaintext, đổi UseTls sang 'false' khớp với CAFE_TLS_ENABLED=false ở Server."
-Write-Host "  3. Xem checklist 5 ảnh thật cần chụp tại DOCS_TASK46_SCREENSHOTS.md."
+Write-Host "[OK] Đã đóng gói 2 bản CafeClient ($Configuration)" -ForegroundColor Green
+Write-Host "  - Azure VM  $AzureDir"
+Write-Host "  - LAN       $LanDir"
+Write-Host "Kiểm tra cấu hình kết nối trong từng tệp QuanLyCafe_Nhom8.exe.config trước khi chạy." -ForegroundColor Yellow
+Write-Host "Nếu dùng chứng chỉ tự ký, hãy điền TlsCertThumbprint."
