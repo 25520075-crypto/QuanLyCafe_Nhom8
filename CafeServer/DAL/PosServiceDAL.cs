@@ -33,6 +33,12 @@ namespace CafeServer.DAL
                     ALTER TABLE dbo.Bills ADD PaymentMethod NVARCHAR(50) NULL DEFAULT N'Tiền mặt';
                 END
 
+                -- Tự động thêm cột ClientTxId (mã giao dịch chống lưu trùng khi đồng bộ Offline) vào bảng Bills nếu chưa có
+                IF COL_LENGTH('dbo.Bills', 'ClientTxId') IS NULL
+                BEGIN
+                    ALTER TABLE dbo.Bills ADD ClientTxId UNIQUEIDENTIFIER NULL;
+                END
+
                 IF COL_LENGTH('dbo.BillDetails', 'Note') IS NULL
                 BEGIN
                     ALTER TABLE dbo.BillDetails ADD Note NVARCHAR(255) NOT NULL DEFAULT N'';
@@ -70,6 +76,21 @@ namespace CafeServer.DAL
                     (N'GrabFood 04', N'Trống');
                 END";
             DatabaseHelper.ExecuteNonQuery(sql);
+
+            // Tách riêng batch để SQL Server nhận diện cột ClientTxId vừa thêm trước khi tạo chỉ mục duy nhất lọc
+            string indexSql = @"
+                SET ANSI_NULLS ON;
+                SET QUOTED_IDENTIFIER ON;
+                IF NOT EXISTS (
+                    SELECT 1 FROM sys.indexes
+                    WHERE name = 'UQ_Bills_ClientTxId' AND object_id = OBJECT_ID('dbo.Bills')
+                )
+                BEGIN
+                    CREATE UNIQUE NONCLUSTERED INDEX UQ_Bills_ClientTxId
+                    ON dbo.Bills(ClientTxId)
+                    WHERE ClientTxId IS NOT NULL;
+                END";
+            DatabaseHelper.ExecuteNonQuery(indexSql);
         }
 
         // Hàm băm mật khẩu sang chuỗi SHA-256 để kiểm tra quyền Quản lý (Admin)
@@ -557,6 +578,285 @@ namespace CafeServer.DAL
         {
             string query = "UPDATE BillDetails SET KitchenStatus = N'Đã phục vụ' WHERE BillDetailId = @Id";
             DatabaseHelper.ExecuteNonQuery(query, new SqlParameter[] { new SqlParameter("@Id", billDetailId) });
+        }
+
+        private static DateTime ConvertUtcToLocalSafe(DateTime dt)
+        {
+            if (dt == default(DateTime) || dt.Year < 2000)
+                return DateTime.Now;
+            if (dt.Kind == DateTimeKind.Utc)
+                return dt.ToLocalTime();
+            if (dt.Kind == DateTimeKind.Unspecified)
+                return DateTime.SpecifyKind(dt, DateTimeKind.Utc).ToLocalTime();
+            return dt;
+        }
+
+        // Tiếp nhận và đồng bộ hóa đơn ngoại tuyến (chống lưu trùng theo ClientTxId & ghi nhận xung đột bàn vào AuditLogs)
+        public OfflineSyncResponseDTO SyncOfflineTransaction(OfflineBillSyncDTO tx, string sessionUsername)
+        {
+            if (tx == null || tx.ClientTxId == Guid.Empty)
+                throw new ArgumentException("Mã giao dịch ClientTxId không hợp lệ!");
+            if (tx.Items == null || tx.Items.Count == 0)
+                throw new ArgumentException("Hóa đơn ngoại tuyến phải có ít nhất 1 món!");
+            if (tx.DiscountPercent < 0 || tx.DiscountPercent > 100)
+                throw new ArgumentException("Phần trăm giảm giá không hợp lệ (phải từ 0 đến 100)!");
+
+            foreach (OfflineBillItemDTO item in tx.Items)
+            {
+                if (item == null || item.ProductId <= 0 || item.Quantity <= 0)
+                    throw new ArgumentException("Chi tiết món trong hóa đơn ngoại tuyến không hợp lệ (ProductId hoặc Quantity <= 0)!");
+            }
+
+            string paymentMethod = string.IsNullOrWhiteSpace(tx.PaymentMethod) ? "Tiền mặt" : tx.PaymentMethod.Trim();
+            DateTime checkInTime = ConvertUtcToLocalSafe(tx.CheckInTimeUtc);
+            DateTime checkOutTime = ConvertUtcToLocalSafe(tx.CheckOutTimeUtc);
+            if (checkOutTime < checkInTime)
+                checkOutTime = checkInTime;
+
+            try
+            {
+                using (SqlConnection conn = DatabaseHelper.GetConnection())
+                {
+                    conn.Open();
+                    using (SqlTransaction trans = conn.BeginTransaction())
+                    {
+                        try
+                        {
+                            // 1. Kiểm tra trùng lặp ClientTxId (Idempotency)
+                            using (SqlCommand cmdCheckDup = new SqlCommand(
+                                "SELECT TOP 1 BillId FROM Bills WITH (UPDLOCK, HOLDLOCK) WHERE ClientTxId = @ClientTxId",
+                                conn, trans))
+                            {
+                                cmdCheckDup.Parameters.AddWithValue("@ClientTxId", tx.ClientTxId);
+                                object dupObj = cmdCheckDup.ExecuteScalar();
+                                if (dupObj != null && dupObj != DBNull.Value)
+                                {
+                                    int existingBillId = Convert.ToInt32(dupObj);
+                                    trans.Commit();
+                                    return new OfflineSyncResponseDTO
+                                    {
+                                        ClientTxId = tx.ClientTxId,
+                                        IsDuplicate = true,
+                                        HasConflict = false,
+                                        ServerBillId = existingBillId,
+                                        Message = $"Đơn đã được đồng bộ trước đó (Hóa đơn #{existingBillId})."
+                                    };
+                                }
+                            }
+
+                            // 2. Xác định bàn & kiểm tra xung đột bàn (KHÔNG chạm hóa đơn đang mở hay đổi trạng thái bàn)
+                            int resolvedTableId = -1;
+                            string resolvedTableName = "";
+                            string tableStatus = "";
+
+                            if (tx.TableId > 0)
+                            {
+                                using (SqlCommand cmdTableById = new SqlCommand(
+                                    "SELECT TableId, TableName, Status FROM Tables WHERE TableId = @TableId",
+                                    conn, trans))
+                                {
+                                    cmdTableById.Parameters.AddWithValue("@TableId", tx.TableId);
+                                    using (SqlDataReader rdr = cmdTableById.ExecuteReader())
+                                    {
+                                        if (rdr.Read())
+                                        {
+                                            resolvedTableId = Convert.ToInt32(rdr["TableId"]);
+                                            resolvedTableName = rdr["TableName"].ToString();
+                                            tableStatus = rdr["Status"].ToString();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (resolvedTableId == -1 && !string.IsNullOrWhiteSpace(tx.TableName))
+                            {
+                                using (SqlCommand cmdTableByName = new SqlCommand(
+                                    "SELECT TOP 1 TableId, TableName, Status FROM Tables WHERE TableName = @TableName",
+                                    conn, trans))
+                                {
+                                    cmdTableByName.Parameters.AddWithValue("@TableName", tx.TableName.Trim());
+                                    using (SqlDataReader rdr = cmdTableByName.ExecuteReader())
+                                    {
+                                        if (rdr.Read())
+                                        {
+                                            resolvedTableId = Convert.ToInt32(rdr["TableId"]);
+                                            resolvedTableName = rdr["TableName"].ToString();
+                                            tableStatus = rdr["Status"].ToString();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (resolvedTableId == -1)
+                                throw new InvalidOperationException($"Không tìm thấy bàn/kênh (TableId={tx.TableId}, TableName='{tx.TableName}') trên máy chủ!");
+
+                            int openBillCount = 0;
+                            using (SqlCommand cmdOpenBills = new SqlCommand(
+                                "SELECT COUNT(1) FROM Bills WHERE TableId = @TableId AND Status = 0",
+                                conn, trans))
+                            {
+                                cmdOpenBills.Parameters.AddWithValue("@TableId", resolvedTableId);
+                                openBillCount = Convert.ToInt32(cmdOpenBills.ExecuteScalar());
+                            }
+
+                            bool hasConflict = openBillCount > 0 || !string.Equals(tableStatus, "Trống", StringComparison.OrdinalIgnoreCase);
+
+                            // 3. Xác định UserId từ phiên đăng nhập (ưu tiên sessionUsername, dự phòng tx.StaffUsername)
+                            object userIdParam = DBNull.Value;
+                            string lookupUser = !string.IsNullOrWhiteSpace(sessionUsername)
+                                ? sessionUsername.Trim()
+                                : (tx.StaffUsername ?? "").Trim();
+
+                            if (!string.IsNullOrEmpty(lookupUser))
+                            {
+                                using (SqlCommand cmdUser = new SqlCommand(
+                                    "SELECT TOP 1 UserId FROM Users WHERE Username = @Username",
+                                    conn, trans))
+                                {
+                                    cmdUser.Parameters.AddWithValue("@Username", lookupUser);
+                                    object uObj = cmdUser.ExecuteScalar();
+                                    if (uObj != null && uObj != DBNull.Value)
+                                        userIdParam = Convert.ToInt32(uObj);
+                                }
+                            }
+
+                            if (userIdParam == DBNull.Value && !string.IsNullOrWhiteSpace(tx.StaffUsername) &&
+                                !string.Equals(tx.StaffUsername.Trim(), lookupUser, StringComparison.OrdinalIgnoreCase))
+                            {
+                                using (SqlCommand cmdFallbackUser = new SqlCommand(
+                                    "SELECT TOP 1 UserId FROM Users WHERE Username = @Username",
+                                    conn, trans))
+                                {
+                                    cmdFallbackUser.Parameters.AddWithValue("@Username", tx.StaffUsername.Trim());
+                                    object uObj = cmdFallbackUser.ExecuteScalar();
+                                    if (uObj != null && uObj != DBNull.Value)
+                                        userIdParam = Convert.ToInt32(uObj);
+                                }
+                            }
+
+                            // 4. Xác thực từng ProductId & tính lại TotalAmount phía Server
+                            decimal rawTotal = 0m;
+                            int totalQty = 0;
+                            List<(int ProductId, int Quantity, decimal UnitPrice)> validatedItems =
+                                new List<(int, int, decimal)>(tx.Items.Count);
+
+                            foreach (OfflineBillItemDTO item in tx.Items)
+                            {
+                                object priceObj;
+                                using (SqlCommand cmdProd = new SqlCommand(
+                                    "SELECT Price FROM Products WHERE ProductId = @ProductId",
+                                    conn, trans))
+                                {
+                                    cmdProd.Parameters.AddWithValue("@ProductId", item.ProductId);
+                                    priceObj = cmdProd.ExecuteScalar();
+                                }
+
+                                if (priceObj == null || priceObj == DBNull.Value)
+                                    throw new InvalidOperationException($"Món #{item.ProductId} ({item.ProductName}) không tồn tại trong hệ thống!");
+
+                                decimal dbPrice = Convert.ToDecimal(priceObj);
+                                decimal unitPrice = item.UnitPrice >= 0 ? item.UnitPrice : dbPrice;
+                                rawTotal += unitPrice * item.Quantity;
+                                totalQty += item.Quantity;
+                                validatedItems.Add((item.ProductId, item.Quantity, unitPrice));
+                            }
+
+                            decimal finalAmount = rawTotal - (rawTotal * tx.DiscountPercent / 100m);
+
+                            // 5. Chèn hóa đơn đã thanh toán (Status = 1) kèm ClientTxId
+                            int newBillId;
+                            using (SqlCommand cmdInsertBill = new SqlCommand(@"
+                                INSERT INTO Bills (TableId, UserId, CheckInTime, CheckOutTime, DiscountPercent, TotalAmount, PaymentMethod, Status, ClientTxId)
+                                OUTPUT INSERTED.BillId
+                                VALUES (@TableId, @UserId, @CheckInTime, @CheckOutTime, @DiscountPercent, @TotalAmount, @PaymentMethod, 1, @ClientTxId)",
+                                conn, trans))
+                            {
+                                cmdInsertBill.Parameters.AddWithValue("@TableId", resolvedTableId);
+                                cmdInsertBill.Parameters.AddWithValue("@UserId", userIdParam);
+                                cmdInsertBill.Parameters.AddWithValue("@CheckInTime", checkInTime);
+                                cmdInsertBill.Parameters.AddWithValue("@CheckOutTime", checkOutTime);
+                                cmdInsertBill.Parameters.AddWithValue("@DiscountPercent", tx.DiscountPercent);
+                                cmdInsertBill.Parameters.AddWithValue("@TotalAmount", finalAmount);
+                                cmdInsertBill.Parameters.AddWithValue("@PaymentMethod", paymentMethod);
+                                cmdInsertBill.Parameters.AddWithValue("@ClientTxId", tx.ClientTxId);
+                                newBillId = Convert.ToInt32(cmdInsertBill.ExecuteScalar());
+                            }
+
+                            // 6. Chèn chi tiết món với KitchenStatus = 'Đã phục vụ' để không đẩy nhầm sang KDS
+                            foreach (var vItem in validatedItems)
+                            {
+                                using (SqlCommand cmdInsertDetail = new SqlCommand(@"
+                                    INSERT INTO BillDetails (BillId, ProductId, Quantity, UnitPrice, KitchenStatus)
+                                    VALUES (@BillId, @ProductId, @Quantity, @UnitPrice, N'Đã phục vụ')",
+                                    conn, trans))
+                                {
+                                    cmdInsertDetail.Parameters.AddWithValue("@BillId", newBillId);
+                                    cmdInsertDetail.Parameters.AddWithValue("@ProductId", vItem.ProductId);
+                                    cmdInsertDetail.Parameters.AddWithValue("@Quantity", vItem.Quantity);
+                                    cmdInsertDetail.Parameters.AddWithValue("@UnitPrice", vItem.UnitPrice);
+                                    cmdInsertDetail.ExecuteNonQuery();
+                                }
+                            }
+
+                            // 7. Ghi AuditLogs nếu phát hiện xung đột bàn
+                            if (hasConflict)
+                            {
+                                using (SqlCommand cmdAudit = new SqlCommand(@"
+                                    INSERT INTO AuditLogs (BillId, ProductId, DeletedQuantity, ActionType, LogTime)
+                                    VALUES (@BillId, @ProductId, @TotalQty, N'Xung đột đồng bộ Offline', GETDATE())",
+                                    conn, trans))
+                                {
+                                    cmdAudit.Parameters.AddWithValue("@BillId", newBillId);
+                                    cmdAudit.Parameters.AddWithValue("@ProductId", validatedItems[0].ProductId);
+                                    cmdAudit.Parameters.AddWithValue("@TotalQty", totalQty);
+                                    cmdAudit.ExecuteNonQuery();
+                                }
+                            }
+
+                            trans.Commit();
+
+                            return new OfflineSyncResponseDTO
+                            {
+                                ClientTxId = tx.ClientTxId,
+                                IsDuplicate = false,
+                                HasConflict = hasConflict,
+                                ServerBillId = newBillId,
+                                Message = hasConflict
+                                    ? $"Đã đồng bộ thành Hóa đơn #{newBillId} tại {resolvedTableName} (phát hiện xung đột bàn đang mở, đã ghi AuditLogs)."
+                                    : $"Đã đồng bộ thành công Hóa đơn #{newBillId} tại {resolvedTableName}."
+                            };
+                        }
+                        catch
+                        {
+                            try { trans.Rollback(); } catch { }
+                            throw;
+                        }
+                    }
+                }
+            }
+            catch (SqlException ex) when (ex.Number == 2601 || ex.Number == 2627)
+            {
+                // Bắt race-condition ở tầng chỉ mục duy nhất UQ_Bills_ClientTxId
+                int existingBillId = 0;
+                try
+                {
+                    object obj = DatabaseHelper.ExecuteScalar(
+                        "SELECT TOP 1 BillId FROM Bills WHERE ClientTxId = @ClientTxId",
+                        new SqlParameter[] { new SqlParameter("@ClientTxId", tx.ClientTxId) });
+                    if (obj != null && obj != DBNull.Value)
+                        existingBillId = Convert.ToInt32(obj);
+                }
+                catch { }
+
+                return new OfflineSyncResponseDTO
+                {
+                    ClientTxId = tx.ClientTxId,
+                    IsDuplicate = true,
+                    HasConflict = false,
+                    ServerBillId = existingBillId,
+                    Message = $"Đơn đã được đồng bộ trước đó (Hóa đơn #{existingBillId})."
+                };
+            }
         }
     }
 }

@@ -65,7 +65,7 @@ BEGIN
 END
 GO
 
--- 5. Bảng Bills: Lưu hóa đơn tổng của từng bàn/đơn và phương thức thanh toán (PaymentMethod)
+-- 5. Bảng Bills: Lưu hóa đơn tổng của từng bàn/đơn, phương thức thanh toán (PaymentMethod) và mã giao dịch Offline (ClientTxId)
 IF OBJECT_ID('dbo.Bills', 'U') IS NULL
 BEGIN
     CREATE TABLE Bills (
@@ -77,8 +77,26 @@ BEGIN
         DiscountPercent INT NOT NULL DEFAULT 0 CHECK (DiscountPercent BETWEEN 0 AND 100),
         TotalAmount DECIMAL(18,0) NOT NULL DEFAULT 0,
         PaymentMethod NVARCHAR(50) NULL DEFAULT N'Tiền mặt',
-        Status INT NOT NULL DEFAULT 0 -- 0: Chưa thanh toán, 1: Đã thanh toán
+        Status INT NOT NULL DEFAULT 0, -- 0: Chưa thanh toán, 1: Đã thanh toán
+        ClientTxId UNIQUEIDENTIFIER NULL
     );
+END
+ELSE IF COL_LENGTH('dbo.Bills', 'ClientTxId') IS NULL
+BEGIN
+    ALTER TABLE dbo.Bills ADD ClientTxId UNIQUEIDENTIFIER NULL;
+END
+GO
+
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = 'UQ_Bills_ClientTxId' AND object_id = OBJECT_ID('dbo.Bills')
+)
+BEGIN
+    CREATE UNIQUE NONCLUSTERED INDEX UQ_Bills_ClientTxId
+    ON dbo.Bills(ClientTxId)
+    WHERE ClientTxId IS NOT NULL;
 END
 GO
 

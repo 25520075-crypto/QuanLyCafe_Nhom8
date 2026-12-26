@@ -35,6 +35,7 @@ namespace CafeServer
     {
         private static readonly ConcurrentDictionary<string, ClientSession> _sessions = new ConcurrentDictionary<string, ClientSession>();
         private static readonly ConcurrentDictionary<int, object> _tableLocks = new ConcurrentDictionary<int, object>();
+        private static readonly ConcurrentDictionary<Guid, object> _offlineTxLocks = new ConcurrentDictionary<Guid, object>();
         private static readonly ConcurrentDictionary<string, (string Otp, DateTime Expiry)> _otpStore = new ConcurrentDictionary<string, (string, DateTime)>();
 
         private static bool _tlsEnabled = false;
@@ -578,6 +579,63 @@ namespace CafeServer
                                 await BroadcastAsync(new PacketMessage { Type = MsgType.TABLE_STATUS_CHANGED, PayloadJson = JsonConvert.SerializeObject(new { TableId = tableId }) });
                             }
                             return Ok(req.Type, new CheckoutResponseDTO { IsSuccess = success, TableId = tableId, FinalAmount = finalAmt });
+                        }
+
+                    case MsgType.SYNC_OFFLINE_TX_REQ:
+                        {
+                            OfflineBillSyncDTO tx = string.IsNullOrWhiteSpace(req.PayloadJson)
+                                ? null
+                                : JsonConvert.DeserializeObject<OfflineBillSyncDTO>(req.PayloadJson);
+
+                            if (tx == null || tx.ClientTxId == Guid.Empty)
+                                return Fail(req.Type, "INVALID_OFFLINE_TX", "Dữ liệu hóa đơn ngoại tuyến hoặc ClientTxId không hợp lệ!");
+
+                            OfflineSyncResponseDTO syncRes = null;
+                            object txLock = _offlineTxLocks.GetOrAdd(tx.ClientTxId, _ => new object());
+                            lock (txLock)
+                            {
+                                if (tx.TableId > 0)
+                                {
+                                    if (!ExecuteWithTableLock(tx.TableId, () =>
+                                    {
+                                        syncRes = _posDal.SyncOfflineTransaction(tx, session.Username);
+                                    }))
+                                    {
+                                        return Fail(MsgType.TABLE_BUSY, "TABLE_BUSY", "Bàn đang được máy khác thao tác, sẽ thử đồng bộ lại!");
+                                    }
+                                }
+                                else
+                                {
+                                    syncRes = _posDal.SyncOfflineTransaction(tx, session.Username);
+                                }
+                            }
+
+                            string tableLabel = string.IsNullOrWhiteSpace(tx.TableName) ? $"Bàn #{tx.TableId}" : tx.TableName;
+                            string methodLabel = string.IsNullOrWhiteSpace(tx.PaymentMethod) ? "Tiền mặt" : tx.PaymentMethod;
+
+                            if (syncRes.IsDuplicate)
+                            {
+                                Console.WriteLine($"[OFFLINE-SYNC] Bỏ qua đơn trùng ClientTxId={tx.ClientTxId} (đã lưu tại Bill #{syncRes.ServerBillId}).");
+                            }
+                            else
+                            {
+                                Console.WriteLine($"[OFFLINE-SYNC] Đồng bộ thành công ClientTxId={tx.ClientTxId} -> Bill #{syncRes.ServerBillId} ({tableLabel}, {tx.FinalAmount:N0} VNĐ){(syncRes.HasConflict ? " [XUNG ĐỘT BÀN]" : "")}.");
+                                await BroadcastAsync(new PacketMessage
+                                {
+                                    Type = MsgType.TABLE_STATUS_CHANGED,
+                                    PayloadJson = JsonConvert.SerializeObject(new { TableId = tx.TableId })
+                                });
+
+                                string chatMsg = $"🔄 [ĐỒNG BỘ OFFLINE] {tableLabel}: +{tx.FinalAmount:N0} VNĐ ({methodLabel}) - Hóa đơn #{syncRes.ServerBillId}" +
+                                                 (syncRes.HasConflict ? " ⚠️ (Xung đột bàn - đã ghi AuditLogs)" : "");
+                                await BroadcastAsync(new PacketMessage
+                                {
+                                    Type = MsgType.CHAT_MESSAGE,
+                                    PayloadJson = JsonConvert.SerializeObject(new { Text = chatMsg })
+                                });
+                            }
+
+                            return Ok(req.Type, syncRes, syncRes.Message);
                         }
 
                     // ================= KDS & THỐNG KÊ =================
