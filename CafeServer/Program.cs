@@ -496,15 +496,28 @@ namespace CafeServer
                             return Ok(req.Type, new { Added = true });
                         }
 
+                    case MsgType.REMOVE_QUANTITY_REQ:
                     case MsgType.REMOVE_ITEM_REQ:
                         {
-                            int tableId = data["TableId"].Value<int>();
-                            int detailId = data["BillDetailId"].Value<int>();
-                            if (!ExecuteWithTableLock(tableId, () => _posDal.RemoveBillDetailItem(detailId, tableId)))
+                            bool legacy = req.Type == MsgType.REMOVE_ITEM_REQ;
+                            if (data["TableId"]?.Type != JTokenType.Integer || data["BillDetailId"]?.Type != JTokenType.Integer ||
+                                (legacy && data["Quantity"] != null) ||
+                                (!legacy && (data["Quantity"]?.Type != JTokenType.Integer ||
+                                             data["ExpectedQuantity"]?.Type != JTokenType.Integer)))
+                                return Fail(req.Type, "INVALID_PAYLOAD", "Thông tin hủy món không hợp lệ.");
+
+                            var removal = data.ToObject<RemoveQuantityRequestDTO>();
+                            if (!legacy && (removal.Quantity < 1 || removal.Quantity > removal.ExpectedQuantity ||
+                                string.IsNullOrWhiteSpace(removal.KitchenStatus)))
+                                return Fail(req.Type, "INVALID_PAYLOAD", "Số lượng hủy không hợp lệ.");
+                            int tableId = removal.TableId;
+                            bool removed = false;
+                            if (!ExecuteWithTableLock(tableId, () => removed = _posDal.RemoveBillDetailItem(removal, legacy)))
                                 return Fail(MsgType.TABLE_BUSY, "TABLE_BUSY", "Bàn đang được máy khác thao tác!");
 
+                            if (!removed)
+                                return Fail(req.Type, "BILL_CHANGED", "Món đã thay đổi hoặc hóa đơn đã đóng. Vui lòng kiểm tra lại.");
                             await BroadcastAsync(new PacketMessage { Type = MsgType.TABLE_STATUS_CHANGED, PayloadJson = JsonConvert.SerializeObject(new { TableId = tableId }) });
-                            await BroadcastAsync(new PacketMessage { Type = MsgType.KDS_NEW_ORDER, PayloadJson = JsonConvert.SerializeObject(new { TableId = tableId }) });
                             return Ok(req.Type, new { Removed = true });
                         }
 

@@ -317,9 +317,11 @@ namespace CafeServer.DAL
             return DatabaseHelper.ExecuteNonQuery(query, new SqlParameter[] { new SqlParameter("@TableId", tableId) });
         }
 
-        // Hủy 1 món khỏi hóa đơn (Lệnh DELETE này sẽ tự động kích hoạt Trigger trg_AuditBillDetailDelete trong SQL)
-        public void RemoveBillDetailItem(int billDetailId, int tableId)
+        // Khóa dòng món và hóa đơn trong suốt lúc kiểm tra và cập nhật số lượng.
+        public bool RemoveBillDetailItem(RemoveQuantityRequestDTO removal, bool legacy)
         {
+            int tableId = removal.TableId;
+            int billDetailId = removal.BillDetailId;
             using (SqlConnection conn = DatabaseHelper.GetConnection())
             {
                 conn.Open();
@@ -327,23 +329,42 @@ namespace CafeServer.DAL
                 {
                     try
                     {
-                        int billId = -1;
-                        using (SqlCommand cmdGetBill = new SqlCommand("SELECT BillId FROM BillDetails WHERE BillDetailId = @DetailId", conn, trans))
+                        int billId, current;
+                        string status;
+                        using (var read = new SqlCommand(@"
+                            SELECT d.BillId, d.Quantity, d.KitchenStatus
+                            FROM Bills b WITH (UPDLOCK, HOLDLOCK)
+                            JOIN BillDetails d WITH (UPDLOCK, HOLDLOCK) ON d.BillId = b.BillId
+                            WHERE b.Status = 0 AND b.TableId = @Table AND d.BillDetailId = @Id", conn, trans))
                         {
-                            cmdGetBill.Parameters.AddWithValue("@DetailId", billDetailId);
-                            object obj = cmdGetBill.ExecuteScalar();
-                            if (obj != null && obj != DBNull.Value)
+                            read.Parameters.AddWithValue("@Table", tableId);
+                            read.Parameters.AddWithValue("@Id", billDetailId);
+                            using (var row = read.ExecuteReader())
                             {
-                                billId = Convert.ToInt32(obj);
+                                if (!row.Read()) return false;
+                                billId = row.GetInt32(0);
+                                current = row.GetInt32(1);
+                                status = row.GetString(2);
                             }
                         }
 
-                        if (billId == -1) return;
+                        int count = legacy ? current : removal.Quantity;
+                        if (count <= 0 || count > current ||
+                            (!legacy && (removal.ExpectedQuantity != current || removal.KitchenStatus != status)))
+                            return false;
 
-                        using (SqlCommand cmdDelete = new SqlCommand("DELETE FROM BillDetails WHERE BillDetailId = @DetailId", conn, trans))
+                        // DELETE đã có trigger ghi nhật ký. UPDATE chỉ ghi phần thực sự hủy.
+                        string sql = count == current
+                            ? "DELETE FROM BillDetails WHERE BillDetailId = @Id"
+                            : @"UPDATE BillDetails SET Quantity = Quantity - @Count
+                                OUTPUT deleted.BillId, deleted.ProductId, @Count, N'Hủy món khỏi hóa đơn'
+                                INTO AuditLogs (BillId, ProductId, DeletedQuantity, ActionType)
+                                WHERE BillDetailId = @Id";
+                        using (var change = new SqlCommand(sql, conn, trans))
                         {
-                            cmdDelete.Parameters.AddWithValue("@DetailId", billDetailId);
-                            cmdDelete.ExecuteNonQuery();
+                            change.Parameters.AddWithValue("@Id", billDetailId);
+                            change.Parameters.AddWithValue("@Count", count);
+                            change.ExecuteNonQuery();
                         }
 
                         int remainingCount = 0;
@@ -378,6 +399,7 @@ namespace CafeServer.DAL
                         }
 
                         trans.Commit();
+                        return true;
                     }
                     catch
                     {

@@ -42,10 +42,39 @@ internal sealed class OfflineOutboxTests
             draft.CheckInTimeUtc.Kind == DateTimeKind.Utc, "Draft identity or check-in changed");
         Check(draft.Items.Count == 2 && draft.Items[0].Quantity == 3 && draft.Items[0].UnitPrice == 20000 &&
             draft.Items[1].UnitPrice == 25000, "Repricing modified an existing item");
-        store.RemoveItem(1, 0);
+        store.RemoveItem(1, 0, 3, 3);
         Check(Open().FindDraft(1).Items.Single().UnitPrice == 25000, "Wrong item removed");
-        store.RemoveItem(1, 0);
+        store.RemoveItem(1, 0, 1, 1);
         Check(Open().Drafts.Count == 0, "Empty draft persisted");
+    }
+
+    private void PartialCancellation()
+    {
+        var store = Open();
+        var tea = new ProductDTO { ProductId = 5, ProductName = "Trà đào", Price = 25000 };
+        store.AddItem(table, tea, 10, "A", "Ít đá");
+        store.AddItem(table, tea, 1, "A", "Không đường");
+        var id = store.FindDraft(1).ClientTxId;
+        var stale = Open();
+        foreach (int invalid in new[] { -1, 0, 11 })
+            Reject<ArgumentOutOfRangeException>(() => store.RemoveItem(1, 0, invalid, 10));
+        Reject<InvalidOperationException>(() => store.RemoveItem(1, 2, 1, 1));
+        store.RemoveItem(1, 0, 2, 10);
+        Reject<InvalidOperationException>(() => stale.RemoveItem(1, 0, 2, 10));
+        Reject<InvalidOperationException>(() => store.RemoveItem(1, 0, 2, 10));
+
+        store = Open();
+        var draft = store.FindDraft(1);
+        Check(draft.ClientTxId == id && draft.Items.Count == 2 &&
+            draft.Items[0].Quantity == 8 && draft.Items[0].Note == "Ít đá" &&
+            draft.Items[1].Quantity == 1 && draft.Items[1].Note == "Không đường",
+            "Partial cancellation changed the wrong item or draft");
+        store.RemoveItem(1, 1, 1, 1);
+        Reject<InvalidOperationException>(() => store.Checkout(id, "A", "Cash", 250000));
+        store.Checkout(id, "A", "Cash", 200000);
+        var paid = Open().Pending.Single();
+        Check(paid.FinalAmount == 200000 && paid.Items.Single().Quantity == 8 &&
+            paid.Items.Single().Note == "Ít đá", "Wrong checkout after partial cancellation");
     }
 
     private void NoteRoundTrip()
@@ -127,14 +156,14 @@ internal sealed class OfflineOutboxTests
         first.AddItem(table, coffee, 1, "A");
         Reject<InvalidOperationException>(() => stale.AddItem(table, coffee, 2, "B"));
         using (File.Open(Path.Combine(directory, "orders.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-            Reject<IOException>(() => first.RemoveItem(1, 0));
+            Reject<IOException>(() => first.RemoveItem(1, 0, 1, 1));
         Check(Open().FindDraft(1).Items.Single().Quantity == 1, "Concurrent edit overwritten");
     }
 
     private static int Main()
     {
         var test = new OfflineOutboxTests();
-        foreach (var run in new Action[] { test.DraftLifecycle, test.NoteRoundTrip, test.CheckoutRecovery, test.LegacyQueueAndAcknowledgements,
+        foreach (var run in new Action[] { test.DraftLifecycle, test.PartialCancellation, test.NoteRoundTrip, test.CheckoutRecovery, test.LegacyQueueAndAcknowledgements,
                                           test.CorruptQueue, test.ConcurrentEdits })
         {
             Directory.CreateDirectory(test.directory);

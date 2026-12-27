@@ -39,7 +39,8 @@ namespace Protocol
         TABLE_STATUS_CHANGED, MENU_UPDATED,
         KDS_NEW_ORDER, KDS_ITEM_DONE, CHAT_MESSAGE,
         PING, PONG, ERROR, TABLE_BUSY, PERMISSION_DENIED,
-        AUTH_REQUIRED                // [MỚI] Chặn lệnh khi phiên chưa đăng nhập
+        AUTH_REQUIRED,               // Chặn lệnh khi phiên chưa đăng nhập
+        REMOVE_QUANTITY_REQ          // Tách khỏi lệnh xóa dòng để server cũ không xóa toàn bộ
     }
 
     public class PacketMessage

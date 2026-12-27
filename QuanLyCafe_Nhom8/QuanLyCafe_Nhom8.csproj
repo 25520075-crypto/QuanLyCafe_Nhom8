@@ -106,6 +106,7 @@
     <Compile Include="Services\NetworkClient.cs" />
     <Compile Include="Services\OfflineCacheService.cs" />
     <Compile Include="Services\OfflineOutboxService.cs" />
+    <Compile Include="Services\PosBillRules.cs" />
     <Compile Include="Services\SmartPaymentService.cs" />
     <EmbeddedResource Include="GUI\FrmAuth.resx">
       <DependentUpon>FrmAuth.cs</DependentUpon>
