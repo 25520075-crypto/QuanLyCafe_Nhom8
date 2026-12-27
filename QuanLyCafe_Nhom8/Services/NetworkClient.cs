@@ -924,12 +924,14 @@ namespace QuanLyCafe_Nhom8.Services
             return count;
         }
 
-        public async Task RemoveBillDetailItemAsync(int billDetailId, int tableId, string tableName, string itemName, bool isSentToKitchen, string managerName)
+        public async Task RemoveBillDetailItemAsync(RemoveQuantityRequestDTO request, string tableName,
+            string itemName, string managerName)
         {
-            var res = await SendRequestAsync(MsgType.REMOVE_ITEM_REQ, new { TableId = tableId, BillDetailId = billDetailId }).ConfigureAwait(false);
+            // Không thử lại bằng REMOVE_ITEM_REQ: server cũ sẽ xóa cả dòng.
+            var res = await SendRequestAsync(MsgType.REMOVE_QUANTITY_REQ, request).ConfigureAwait(false);
             if (!res.Success) throw new ServerRequestException(res);
-            if (isSentToKitchen)
-                await SendChatAsync($"⚠️ [CẢNH BÁO HỦY MÓN] Bàn: {tableName} | Món: {itemName} | Duyệt: {managerName}").ConfigureAwait(false);
+            if (request.KitchenStatus != PosBillRules.DraftStatus)
+                await SendChatAsync($"⚠️ [HỦY MÓN] {tableName} | {itemName} | Hủy {request.Quantity}/{request.ExpectedQuantity}, còn {request.ExpectedQuantity - request.Quantity} | Duyệt: {managerName}").ConfigureAwait(false);
         }
 
         public async Task MoveToEmptyTableAsync(int sourceTableId, int targetTableId)

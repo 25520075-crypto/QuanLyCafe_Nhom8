@@ -862,35 +862,72 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
-            int billDetailId = Convert.ToInt32(dgvBillDetails.CurrentRow.Cells["BillDetailId"].Value);
-
-            if (UsesLocalBill)
+            // Sự kiện TCP có thể đổi dòng đang chọn trong lúc hộp thoại đang mở.
+            var cells = dgvBillDetails.CurrentRow.Cells;
+            int tableId = _selectedTableId;
+            string tableName = _selectedTableName;
+            string itemName = Convert.ToString(cells["Tên món"].Value);
+            string note = Convert.ToString(cells["Ghi chú"].Value);
+            bool local = UsesLocalBill;
+            Guid? draftId = SelectedDraft?.ClientTxId;
+            DataTable expected = DisplayedBill;
+            var request = new RemoveQuantityRequestDTO
             {
-                if (SelectedDraft != null)
-                    await EditLocalBillAsync(() => _orders.RemoveItem(_selectedTableId, billDetailId - 1));
+                TableId = tableId,
+                BillDetailId = Convert.ToInt32(cells["BillDetailId"].Value),
+                ExpectedQuantity = Convert.ToInt32(cells["SL"].Value),
+                KitchenStatus = Convert.ToString(cells["Trạng thái"].Value)
+            };
+            using (var dialog = new CancelQuantityDialog(tableName, itemName, note, request.ExpectedQuantity))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Quantity == 0 || IsDisposed) return;
+                request.Quantity = dialog.Quantity;
+            }
+            if (tableId != _selectedTableId || local != UsesLocalBill || draftId != SelectedDraft?.ClientTxId ||
+                !PosBillRules.SameBill(expected, DisplayedBill))
+            {
+                Warn("Hóa đơn đã thay đổi. Vui lòng chọn lại món cần hủy.");
                 return;
             }
 
-            int tableId = _selectedTableId;
-            string itemName = dgvBillDetails.CurrentRow.Cells["Tên món"].Value.ToString();
-            DataTable expected = DisplayedBill;
-            bool isSentToKitchen = Convert.ToString(dgvBillDetails.CurrentRow.Cells["Trạng thái"].Value).Trim()
-                != PosBillRules.DraftStatus;
+            if (local)
+            {
+                if (draftId.HasValue)
+                    await EditLocalBillAsync(() => _orders.RemoveItem(tableId, request.BillDetailId - 1,
+                        request.Quantity, request.ExpectedQuantity));
+                return;
+            }
+
+            bool isSentToKitchen = request.KitchenStatus != PosBillRules.DraftStatus;
             string managerName = "";
 
             if (isSentToKitchen)
             {
                 ManagerVerifyResponseDTO approval = await RequestManagerApprovalDialogAsync(
-                    $"Hủy món ĐÃ GỬI PHA CHẾ [{itemName}] tại {_selectedTableName}");
+                    $"Hủy {request.Quantity}/{request.ExpectedQuantity} tại {tableName} • {itemName} đã gửi pha chế");
                 if (!approval.IsApproved || UsesLocalBill || tableId != _selectedTableId) return;
                 managerName = approval.ManagerFullName;
             }
 
             if (!await CheckOnlineBillAsync(tableId, expected)) return;
-            await _netClient.RemoveBillDetailItemAsync(billDetailId, tableId, _selectedTableName, itemName, isSentToKitchen, managerName);
+            try
+            {
+                await _netClient.RemoveBillDetailItemAsync(request, tableName, itemName, managerName);
+            }
+            catch (ServerRequestException ex) when (ex.ErrorCode == "UNKNOWN_MSG")
+            {
+                Warn("Máy chủ chưa hỗ trợ hủy theo số lượng. Chưa hủy món. Hãy cập nhật CafeServer và Protocol.dll.");
+                return;
+            }
+            catch (ServerRequestException ex) when (ex.ErrorCode == "BILL_CHANGED")
+            {
+                await RefreshAllAsync();
+                if (!IsDisposed) Warn(ex.Message);
+                return;
+            }
             await RefreshAllAsync();
             if (!IsDisposed && isSentToKitchen)
-                Info($"Đã hủy món [{itemName}] (Quản lý duyệt: {managerName}).", "Đã hủy món");
+                Info($"Đã hủy {request.Quantity} × {itemName} tại {tableName}. Còn lại {request.ExpectedQuantity - request.Quantity}.\nQuản lý duyệt: {managerName}", "Đã hủy món");
         }
 
         private async Task ApplyDiscountAsync()

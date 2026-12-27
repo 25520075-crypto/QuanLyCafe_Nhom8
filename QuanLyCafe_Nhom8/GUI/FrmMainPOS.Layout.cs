@@ -578,6 +578,76 @@ namespace QuanLyCafe_Nhom8.GUI
 
         // ==================== CÁC HỘP THOẠI (DIALOGS & IN ẤN) ====================
 
+        private sealed class CancelQuantityDialog : Form
+        {
+            public int Quantity { get; private set; }
+
+            public CancelQuantityDialog(string table, string product, string note, int available)
+            {
+                Text = $"Hủy món • {table}";
+                ClientSize = new Size(440, 260);
+                FormBorderStyle = FormBorderStyle.FixedDialog;
+                StartPosition = FormStartPosition.CenterParent;
+                MaximizeBox = MinimizeBox = false;
+                BackColor = Color.White;
+                Font = Theme.Regular10;
+                var title = new Label
+                {
+                    Text = $"{available} × {product}", Font = Theme.Header, ForeColor = Theme.Brown,
+                    Location = new Point(20, 14), Size = new Size(400, 28),
+                    AutoEllipsis = true, UseMnemonic = false
+                };
+                var detail = new Label
+                {
+                    Text = string.IsNullOrWhiteSpace(note) ? "Không có ghi chú" : note,
+                    Location = new Point(20, 44), Size = new Size(400, 42),
+                    AutoEllipsis = true, UseMnemonic = false, ForeColor = Theme.SlateBtn
+                };
+                var caption = new Label
+                {
+                    Text = "Số lượng hủy", Font = Theme.Bold10,
+                    Location = new Point(20, 103), AutoSize = true
+                };
+                var input = new TextBox
+                {
+                    Text = "1", TextAlign = HorizontalAlignment.Center, Font = Theme.Header,
+                    Location = new Point(232, 100), Width = 120, TabIndex = 0, AccessibleName = "Số lượng hủy"
+                };
+                var minus = MakeButton("−", new Point(180, 95), new Size(42, 36), Theme.SlateBtn);
+                var plus = MakeButton("+", new Point(362, 95), new Size(42, 36), Theme.SlateBtn);
+                var remaining = new Label
+                {
+                    Location = new Point(20, 148), Size = new Size(400, 36),
+                    Font = Theme.Bold10, TextAlign = ContentAlignment.MiddleCenter
+                };
+                var back = MakeButton("Quay lại", new Point(20, 201), new Size(136, 40), Theme.SlateBtn);
+                var confirm = MakeButton("", new Point(168, 201), new Size(252, 40), Theme.Red);
+                back.DialogResult = DialogResult.Cancel;
+                confirm.DialogResult = DialogResult.OK;
+                void UpdateCount()
+                {
+                    // Không tự sửa số vượt giới hạn thành số tối đa, tránh hủy nhầm cả dòng.
+                    bool valid = int.TryParse(input.Text.Trim(), out int count) && count >= 1 && count <= available;
+                    Quantity = valid ? count : 0;
+                    minus.Enabled = valid && count > 1;
+                    plus.Enabled = valid && count < available;
+                    confirm.Enabled = valid;
+                    confirm.Text = valid && count == available ? "Hủy toàn bộ dòng món" : "Xác nhận hủy";
+                    remaining.ForeColor = valid && count < available ? Theme.GreenDark : Theme.Red;
+                    remaining.Text = valid ? $"Còn lại {available - count}"
+                        : $"Nhập số nguyên từ 1 đến {available}.";
+                }
+                minus.Click += (s, e) => input.Text = (Quantity - 1).ToString();
+                plus.Click += (s, e) => input.Text = (Quantity + 1).ToString();
+                input.TextChanged += (s, e) => UpdateCount();
+                Controls.AddRange(new Control[] { input, title, detail, caption, minus, plus, remaining, back, confirm });
+                AcceptButton = confirm;
+                CancelButton = back;
+                Shown += (s, e) => { input.Focus(); input.SelectAll(); };
+                UpdateCount();
+            }
+        }
+
         private async Task<ManagerVerifyResponseDTO> RequestManagerApprovalDialogAsync(string actionTitle)
         {
             var rejected = new ManagerVerifyResponseDTO { IsApproved = false, ManagerFullName = "" };
@@ -585,7 +655,7 @@ namespace QuanLyCafe_Nhom8.GUI
             using (Form authForm = new Form())
             {
                 authForm.Text = "Yêu cầu Quản lý phê duyệt";
-                authForm.Size = new Size(420, 250);
+                authForm.ClientSize = new Size(470, 215);
                 authForm.StartPosition = FormStartPosition.CenterParent;
                 authForm.FormBorderStyle = FormBorderStyle.FixedDialog;
                 authForm.MaximizeBox = false;
@@ -598,7 +668,7 @@ namespace QuanLyCafe_Nhom8.GUI
                     Font = Theme.Bold95,
                     ForeColor = Theme.Red,
                     Location = new Point(20, 15),
-                    AutoSize = true
+                    UseMnemonic = false, AutoEllipsis = true, Size = new Size(430, 52)
                 };
 
                 Label lblUser = new Label { Text = "TK Quản lý:", Location = new Point(20, 72), AutoSize = true, Font = Theme.Regular10 };

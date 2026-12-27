@@ -50,6 +50,15 @@ namespace Protocol
         public string Note { get; set; } = ""; // [MỚI] Ghi chú món (ít đường/đá...)
     }
 
+    public class RemoveQuantityRequestDTO
+    {
+        public int TableId { get; set; }
+        public int BillDetailId { get; set; }
+        public int Quantity { get; set; }
+        public int ExpectedQuantity { get; set; }
+        public string KitchenStatus { get; set; }
+    }
+
     public class KitchenItemDTO
     {
         public int BillDetailId { get; set; }

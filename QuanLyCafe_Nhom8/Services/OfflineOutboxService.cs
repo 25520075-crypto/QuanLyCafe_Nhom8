@@ -81,13 +81,23 @@ namespace QuanLyCafe_Nhom8.Services
             }
         }
 
-        public void RemoveItem(int tableId, int itemIndex)
+        public void RemoveItem(int tableId, int itemIndex, int quantity, int expectedQuantity)
         {
+            if (quantity < 1 || quantity > expectedQuantity)
+                throw new ArgumentOutOfRangeException(nameof(quantity), "Số lượng hủy không hợp lệ.");
+
             using (LockFiles())
             {
                 var drafts = ReadCurrentDrafts();
-                var draft = drafts.Single(d => d.TableId == tableId);
-                draft.Items.RemoveAt(itemIndex);
+                var draft = drafts.FirstOrDefault(d => d.TableId == tableId);
+                if (draft == null || itemIndex < 0 || itemIndex >= draft.Items.Count ||
+                    draft.Items[itemIndex].Quantity != expectedQuantity)
+                    throw new InvalidOperationException("Món đã thay đổi. Hãy kiểm tra lại giỏ trước khi hủy.");
+
+                if (quantity == expectedQuantity)
+                    draft.Items.RemoveAt(itemIndex);
+                else
+                    draft.Items[itemIndex].Quantity -= quantity;
                 if (draft.Items.Count == 0) drafts.Remove(draft);
                 SaveJson(DraftPath, drafts);
                 Drafts = drafts;
