@@ -83,6 +83,7 @@ namespace CafeServer.DAL
             {
                 list.Add(new OrderItemDTO
                 {
+                    BillId = Convert.ToInt32(r["BillId"]),
                     BillDetailId = Convert.ToInt32(r["BillDetailId"]),
                     ProductName = r["Tên món"].ToString(),
                     Quantity = Convert.ToInt32(r["SL"]),

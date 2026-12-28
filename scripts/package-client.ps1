@@ -57,21 +57,29 @@ function New-ClientConfig([string]$TemplatePath, [string]$TargetPath) {
 $mb = Find-MsBuild
 Write-Host "[BUILD] Sử dụng: $($mb.Tool) $($mb.Args -join ' ')" -ForegroundColor Cyan
 
-$buildArgs = @() + $mb.Args + @($ClientProj, "/t:Build", "/p:Configuration=$Configuration", "/p:Platform=AnyCPU", "/v:minimal")
+# Dự án dùng packages.config và HintPath tương đối đến thư mục packages ở gốc repo.
+$buildArgs = @() + $mb.Args + @(
+    $ClientProj, "/restore", "/p:RestorePackagesConfig=true", "/p:RestoreRepositoryPath=$RepoRoot\packages",
+    "/t:Build", "/p:Configuration=$Configuration", "/p:Platform=AnyCPU", "/v:minimal"
+)
 & $mb.Tool @buildArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Build QuanLyCafe_Nhom8 ($Configuration) thất bại với mã lỗi $LASTEXITCODE."
 }
 
-foreach ($name in "QuanLyCafe_Nhom8.exe", "QuanLyCafe_Nhom8.exe.config", "QRCoder.dll", "Protocol.dll", "Newtonsoft.Json.dll") {
+# Kiểm tra cả DLL phụ thuộc của QR offline, không chép DLL cũ còn sót trong bin.
+$project = [xml]::new()
+$project.Load($ClientProj)
+$names = @("QuanLyCafe_Nhom8.exe", "Protocol.dll") + @(
+    $project.GetElementsByTagName("HintPath") | ForEach-Object { [IO.Path]::GetFileName($_.InnerText) }
+)
+foreach ($name in $names + "QuanLyCafe_Nhom8.exe.config") {
     if (-not (Test-Path -LiteralPath (Join-Path $ClientOut $name) -PathType Leaf)) {
         throw "Không tìm thấy $name trong $ClientOut"
     }
 }
 
-$binaries = Get-ChildItem -LiteralPath $ClientOut -File | Where-Object {
-    $_.Name -eq "QuanLyCafe_Nhom8.exe" -or $_.Extension -eq ".dll"
-}
+$binaries = $names | ForEach-Object { Get-Item -LiteralPath (Join-Path $ClientOut $_) }
 $targets = @(
     @{ Directory = $AzureDir; Profile = "azure" }
     @{ Directory = $LanDir; Profile = "lan" }
@@ -100,5 +108,6 @@ Write-Host ""
 Write-Host "[OK] Đã đóng gói 2 bản CafeClient ($Configuration)" -ForegroundColor Green
 Write-Host "  - Azure VM  $AzureDir"
 Write-Host "  - LAN       $LanDir"
+Write-Host "Máy client cần .NET Framework 4.8, không cần cài SQL Server."
 Write-Host "Kiểm tra cấu hình kết nối trong từng tệp QuanLyCafe_Nhom8.exe.config trước khi chạy." -ForegroundColor Yellow
 Write-Host "Nếu dùng chứng chỉ tự ký, hãy điền TlsCertThumbprint."

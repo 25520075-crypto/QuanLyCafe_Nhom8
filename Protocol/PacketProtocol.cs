@@ -54,6 +54,14 @@ namespace Protocol
         public string Message { get; set; } = "";
     }
 
+    public static class LocalServerCertificate
+    {
+        // Chỉ dùng chung dấu vân tay công khai giữa hai ứng dụng trên cùng tài khoản Windows.
+        public static string ThumbprintPath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "QuanLyCafe_Nhom8", "TLS", "server.thumbprint");
+    }
+
     public static class FramingHelper
     {
         public const int DefaultTcpPort = 9000;

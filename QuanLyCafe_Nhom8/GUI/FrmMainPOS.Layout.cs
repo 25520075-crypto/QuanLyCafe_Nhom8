@@ -251,12 +251,20 @@ namespace QuanLyCafe_Nhom8.GUI
         {
             this.Text = "Hệ thống Quản lý Quán Cafe - COFFEE FEFA (Nhóm 8)";
             this.ClientSize = new Size(1334, 802);
+            var workArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+            this.Size = new Size(Math.Min(Width, workArea.Width), Math.Min(Height, workArea.Height));
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = Theme.BgMain;
             this.DoubleBuffered = true;
 
             // 1. THANH HEADER TRÊN CÙNG (Đồng bộ 1 tông nền gọn gàng)
-            Panel pnlTopHeader = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = Theme.Brown };
+            const int contentWidth = 1320;
+            int ScrollbarHeight() => ClientSize.Width < contentWidth ? SystemInformation.HorizontalScrollBarHeight : 0;
+            Panel pnlTopHeader = new Panel
+            {
+                Dock = DockStyle.Top, Height = 58 + ScrollbarHeight(), BackColor = Theme.Brown, AutoScroll = true
+            };
+            ClientSizeChanged += (s, e) => pnlTopHeader.Height = 58 + ScrollbarHeight();
 
             Label lblBrand = new Label
             {
@@ -570,9 +578,26 @@ namespace QuanLyCafe_Nhom8.GUI
             UpdateConnectionLabel();
             clock.Start();
 
-            // Phần nội dung cuộn riêng, thanh trạng thái không che nút thu tiền.
+            // Khi hiện thanh offline hoặc thu nhỏ cửa sổ, chỉ co vùng bàn, danh sách món và mã QR.
+            const AnchorStyles bottomLeft = AnchorStyles.Bottom | AnchorStyles.Left;
+            flpTables.Anchor = dgvBillDetails.Anchor = picVietQR.Anchor = AnchorStyles.Top | bottomLeft;
+            foreach (Control control in new Control[]
+            {
+                btnMoveTable, btnMergeTable, btnSendKitchen, btnRemoveItem, lblDiscountTitle,
+                nudDiscount, btnApplyDiscount, pnlTotalBox, btnPrintBill, lblMethod,
+                cboPaymentMethod, btnConfirmPayment, _connectionLabel
+            })
+                control.Anchor = bottomLeft;
+
             var body = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
             body.Controls.AddRange(new Control[] { pnlLeft, pnlCenter, pnlRight });
+            body.SizeChanged += (s, e) =>
+            {
+                int available = body.Height - 28 - ScrollbarHeight();
+                int height = Math.Max(520, Math.Min(680, available));
+                pnlLeft.Height = pnlCenter.Height = pnlRight.Height = height;
+                body.PerformLayout();
+            };
             this.Controls.AddRange(new Control[] { body, pnlTopHeader });
         }
 
@@ -895,7 +920,7 @@ namespace QuanLyCafe_Nhom8.GUI
             using (Form billForm = new Form())
             {
                 billForm.Text = $"Phiếu Tính Tiền - {_selectedTableName}";
-                billForm.Size = new Size(440, 720);
+                billForm.Size = new Size(440, Math.Min(720, Screen.FromControl(this).WorkingArea.Height));
                 billForm.StartPosition = FormStartPosition.CenterParent;
                 billForm.BackColor = Color.White;
 

@@ -62,7 +62,7 @@ namespace QuanLyCafe_Nhom8.Services
         public string ConfiguredServerIp { get; set; } =
             (ConfigurationManager.AppSettings["ServerIp"] ?? "").Trim();
 
-        public bool UseTls { get; set; } = ParseBoolSetting("UseTls", false);
+        public bool UseTls { get; set; } = ParseBoolSetting("UseTls", true);
         public string ConfiguredTlsTargetHost { get; set; } =
             (ConfigurationManager.AppSettings["TlsTargetHost"] ?? "").Trim();
         public bool AllowSelfSignedCert { get; set; } = ParseBoolSetting("AllowSelfSignedCert", false);
@@ -212,18 +212,26 @@ namespace QuanLyCafe_Nhom8.Services
             X509Chain chain,
             SslPolicyErrors sslPolicyErrors)
         {
-            if (sslPolicyErrors == SslPolicyErrors.None) return true;
-            if (!AllowSelfSignedCert || certificate == null) return false;
-
-            // Nếu đã ghim Thumbprint trong App.config -> bắt buộc khớp chính xác chứng chỉ của CafeServer
-            if (!string.IsNullOrEmpty(ConfiguredTlsThumbprint))
+            if (certificate == null) return false;
+            string pin = NormalizeThumbprint(ConfiguredTlsThumbprint);
+            if (pin.Length == 0 && AllowSelfSignedCert && sslPolicyErrors != SslPolicyErrors.None &&
+                IPAddress.TryParse(ConfiguredServerIp, out var ip) && IPAddress.IsLoopback(ip) &&
+                File.Exists(LocalServerCertificate.ThumbprintPath))
             {
-                string actualThumbprint = NormalizeThumbprint(certificate.GetCertHashString());
-                return string.Equals(actualThumbprint, ConfiguredTlsThumbprint, StringComparison.OrdinalIgnoreCase);
+                // Chỉ đọc dấu vân tay mà server cùng tài khoản Windows đã lưu cho kết nối cục bộ.
+                pin = NormalizeThumbprint(File.ReadAllText(LocalServerCertificate.ThumbprintPath));
             }
 
-            // Chế độ demo self-signed trong LAN/Azure VM khi chưa cấu hình Thumbprint (đã bật rõ AllowSelfSignedCert=true)
-            return true;
+            if (pin.Length != 0 && pin != NormalizeThumbprint(certificate.GetCertHashString())) return false;
+            if (sslPolicyErrors == SslPolicyErrors.None) return true;
+            if (!AllowSelfSignedCert || pin.Length == 0 || chain == null ||
+                sslPolicyErrors != SslPolicyErrors.RemoteCertificateChainErrors ||
+                chain.ChainElements.Count != 1) return false;
+
+            // Chỉ bỏ qua việc gốc tự ký chưa được Windows tin cậy. Vẫn kiểm tra tên, hạn và mục đích sử dụng.
+            foreach (var status in chain.ChainStatus)
+                if (status.Status != X509ChainStatusFlags.UntrustedRoot) return false;
+            return chain.ChainStatus.Length > 0;
         }
 
         private async Task<bool> EnsureConnectedAsync()
@@ -352,6 +360,8 @@ namespace QuanLyCafe_Nhom8.Services
                 {
                     try { newStream?.Dispose(); } catch { }
                     try { newClient?.Close(); } catch { }
+                    if (ex is AuthenticationException)
+                        OnConnectionStateChanged?.Invoke(false, "TLS thất bại. Kiểm tra TlsTargetHost và TlsCertThumbprint của CafeServer.");
                 }
                 if (ex is ServerRequestException || ex is TimeoutException) throw;
                 return false;
@@ -502,7 +512,6 @@ namespace QuanLyCafe_Nhom8.Services
                                 _pingRequestId = null;
                             }
                         }
-                        continue;
                     }
 
                     // Nếu là phản hồi của 1 Request đang chờ -> trả về đúng TaskCompletionSource
@@ -512,6 +521,8 @@ namespace QuanLyCafe_Nhom8.Services
                         tcs.TrySetResult(packet);
                         continue;
                     }
+                    // PONG của heartbeat nền không có tác vụ chờ và không phải sự kiện broadcast.
+                    if (packet.Type == MsgType.PONG) continue;
 
                     // Nếu là gói Server Broadcast (Realtime Push)
                     if (packet.Type == MsgType.CHAT_MESSAGE)
@@ -823,8 +834,11 @@ namespace QuanLyCafe_Nhom8.Services
         public async Task<DataTable> GetBillDetailsByTableAsync(int tableId)
         {
             var res = await SendRequestAsync(MsgType.GET_BILL_DETAILS_REQ, new { TableId = tableId }).ConfigureAwait(false);
-            var items = DeserializeOrThrow<List<OrderItemDTO>>(res);
+            return BuildBillTable(DeserializeOrThrow<List<OrderItemDTO>>(res));
+        }
 
+        private static DataTable BuildBillTable(List<OrderItemDTO> items)
+        {
             DataTable dt = new DataTable();
             dt.Columns.Add("BillDetailId", typeof(int));
             dt.Columns.Add("Tên món", typeof(string));
@@ -833,9 +847,10 @@ namespace QuanLyCafe_Nhom8.Services
             dt.Columns.Add("Thành tiền", typeof(decimal));
             dt.Columns.Add("Trạng thái", typeof(string));
             dt.Columns.Add("Ghi chú", typeof(string));
+            dt.Columns.Add("BillId", typeof(int));
 
             foreach (var it in items)
-                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus, it.Note ?? "");
+                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus, it.Note ?? "", it.BillId);
             return dt;
         }
 
@@ -884,20 +899,7 @@ namespace QuanLyCafe_Nhom8.Services
         public DataTable GetBillDetailsByTable(int tableId)
         {
             var res = Task.Run(() => SendRequestAsync(MsgType.GET_BILL_DETAILS_REQ, new { TableId = tableId })).GetAwaiter().GetResult();
-            var items = DeserializeOrThrow<List<OrderItemDTO>>(res);
-
-            DataTable dt = new DataTable();
-            dt.Columns.Add("BillDetailId", typeof(int));
-            dt.Columns.Add("Tên món", typeof(string));
-            dt.Columns.Add("SL", typeof(int));
-            dt.Columns.Add("Đơn giá", typeof(decimal));
-            dt.Columns.Add("Thành tiền", typeof(decimal));
-            dt.Columns.Add("Trạng thái", typeof(string));
-            dt.Columns.Add("Ghi chú", typeof(string));
-
-            foreach (var it in items)
-                dt.Rows.Add(it.BillDetailId, it.ProductName, it.Quantity, it.UnitPrice, it.SubTotal, it.KitchenStatus, it.Note ?? "");
-            return dt;
+            return BuildBillTable(DeserializeOrThrow<List<OrderItemDTO>>(res));
         }
 
         public bool VerifyManagerAccount(string username, string password, out string managerFullName)
@@ -946,13 +948,29 @@ namespace QuanLyCafe_Nhom8.Services
             if (!res.Success) throw new ServerRequestException(res);
         }
 
-        public async Task<CheckoutResponseDTO> CheckoutTableAsync(int tableId, string tableName, int discountPercent, string paymentMethod)
+        public async Task<CheckoutResponseDTO> CheckoutTableAsync(int tableId, string tableName,
+            int discountPercent, string paymentMethod, DataTable expected)
         {
-            var res = await SendRequestAsync(MsgType.CHECKOUT_REQ, new
+            int billId = (int)expected.Rows[0]["BillId"];
+            if (billId <= 0)
+                throw new InvalidOperationException("Máy chủ chưa trả mã hóa đơn. Vui lòng cập nhật CafeServer trước khi thanh toán.");
+
+            var items = new List<CheckoutItemDTO>();
+            foreach (DataRow row in expected.Rows)
+                items.Add(new CheckoutItemDTO
+                {
+                    BillDetailId = (int)row["BillDetailId"],
+                    Quantity = (int)row["SL"],
+                    UnitPrice = (decimal)row["Đơn giá"]
+                });
+
+            var res = await SendRequestAsync(MsgType.CHECKOUT_REQ, new CheckoutRequestDTO
             {
                 TableId = tableId,
+                BillId = billId,
                 DiscountPercent = discountPercent,
-                PaymentMethod = paymentMethod
+                PaymentMethod = paymentMethod,
+                ExpectedItems = items
             }).ConfigureAwait(false);
             var dto = DeserializeOrThrow<CheckoutResponseDTO>(res);
             if (dto.IsSuccess)

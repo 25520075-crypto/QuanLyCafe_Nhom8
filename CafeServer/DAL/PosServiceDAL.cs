@@ -188,7 +188,7 @@ namespace CafeServer.DAL
         public DataTable GetBillDetailsByTable(int tableId)
         {
             string query = @"
-                SELECT bd.BillDetailId, p.ProductName AS [Tên món], bd.Quantity AS [SL], bd.UnitPrice AS [Đơn giá], 
+                SELECT bd.BillId, bd.BillDetailId, p.ProductName AS [Tên món], bd.Quantity AS [SL], bd.UnitPrice AS [Đơn giá],
                        (bd.Quantity * bd.UnitPrice) AS [Thành tiền], bd.KitchenStatus AS [Trạng thái],
                        ISNULL(bd.Note, N'') AS [Ghi chú]
                 FROM BillDetails bd
@@ -545,9 +545,21 @@ namespace CafeServer.DAL
         }
 
         // Chốt thanh toán hóa đơn, lưu phương thức thanh toán (Tiền mặt / Chuyển khoản / Shopee / Grab) và trả bàn về 'Trống'
-        public bool CheckoutTable(int tableId, int discountPercent, string paymentMethod, out decimal finalAmount)
+        public bool CheckoutTable(CheckoutRequestDTO request, out decimal finalAmount)
         {
             finalAmount = 0;
+            if (request?.ExpectedItems == null || request.ExpectedItems.Count == 0 ||
+                request.DiscountPercent < 0 || request.DiscountPercent > 100 ||
+                string.IsNullOrWhiteSpace(request.PaymentMethod) || request.PaymentMethod.Length > 50)
+                return false;
+
+            var expected = new Dictionary<int, CheckoutItemDTO>();
+            foreach (var item in request.ExpectedItems)
+            {
+                if (item == null || expected.ContainsKey(item.BillDetailId)) return false;
+                expected.Add(item.BillDetailId, item);
+            }
+
             using (SqlConnection conn = DatabaseHelper.GetConnection())
             {
                 conn.Open();
@@ -555,45 +567,58 @@ namespace CafeServer.DAL
                 {
                     try
                     {
-                        int billId = -1;
-                        using (SqlCommand cmdGetBill = new SqlCommand("SELECT TOP 1 BillId FROM Bills WHERE TableId = @TableId AND Status = 0", conn, trans))
-                        {
-                            cmdGetBill.Parameters.AddWithValue("@TableId", tableId);
-                            object obj = cmdGetBill.ExecuteScalar();
-                            if (obj == null || obj == DBNull.Value)
-                            {
-                                return false;
-                            }
-                            billId = Convert.ToInt32(obj);
-                        }
-
+                        // Giữ khóa từ khi đối chiếu tới khi đóng hóa đơn. Cùng một bàn
+                        // có thể đã phục vụ khách mới khi yêu cầu thanh toán cũ đến nơi.
                         decimal rawTotal = 0;
-                        using (SqlCommand cmdSum = new SqlCommand("SELECT ISNULL(SUM(Quantity * UnitPrice), 0) FROM BillDetails WHERE BillId = @BillId", conn, trans))
+                        using (var read = new SqlCommand(@"
+                            SELECT b.BillId, d.BillDetailId, d.Quantity, d.UnitPrice, d.KitchenStatus
+                            FROM Bills b WITH (UPDLOCK, HOLDLOCK)
+                            LEFT JOIN BillDetails d WITH (UPDLOCK, HOLDLOCK) ON d.BillId = b.BillId
+                            WHERE b.TableId = @TableId AND b.Status = 0", conn, trans))
                         {
-                            cmdSum.Parameters.AddWithValue("@BillId", billId);
-                            rawTotal = Convert.ToDecimal(cmdSum.ExecuteScalar());
-                        }
+                            read.Parameters.AddWithValue("@TableId", request.TableId);
+                            using (var row = read.ExecuteReader())
+                            {
+                                while (row.Read())
+                                {
+                                    if (row.GetInt32(0) != request.BillId || row.IsDBNull(1) ||
+                                        !expected.TryGetValue(row.GetInt32(1), out var item)) return false;
 
-                        finalAmount = rawTotal - (rawTotal * discountPercent / 100m);
+                                    int quantity = row.GetInt32(2);
+                                    decimal price = row.GetDecimal(3);
+                                    string status = row.GetString(4);
+                                    if (quantity != item.Quantity || price != item.UnitPrice ||
+                                        (status != "Chờ pha chế" && status != "Đã phục vụ")) return false;
+
+                                    rawTotal += quantity * price;
+                                    expected.Remove(item.BillDetailId);
+                                }
+                            }
+                        }
+                        if (expected.Count != 0) return false;
+
+                        decimal total = BillTotals.AfterDiscount(rawTotal, request.DiscountPercent);
 
                         // Cập nhật trạng thái hóa đơn Status = 1 (Đã thanh toán) và lưu loại tiền thanh toán
-                        using (SqlCommand cmdCloseBill = new SqlCommand("UPDATE Bills SET CheckOutTime = GETDATE(), DiscountPercent = @Discount, TotalAmount = @FinalAmount, PaymentMethod = @Method, Status = 1 WHERE BillId = @BillId", conn, trans))
+                        using (SqlCommand cmdCloseBill = new SqlCommand("UPDATE Bills SET CheckOutTime = GETDATE(), DiscountPercent = @Discount, TotalAmount = @FinalAmount, PaymentMethod = @Method, Status = 1 WHERE BillId = @BillId AND TableId = @TableId AND Status = 0", conn, trans))
                         {
-                            cmdCloseBill.Parameters.AddWithValue("@Discount", discountPercent);
-                            cmdCloseBill.Parameters.AddWithValue("@FinalAmount", finalAmount);
-                            cmdCloseBill.Parameters.AddWithValue("@Method", paymentMethod);
-                            cmdCloseBill.Parameters.AddWithValue("@BillId", billId);
-                            cmdCloseBill.ExecuteNonQuery();
+                            cmdCloseBill.Parameters.AddWithValue("@Discount", request.DiscountPercent);
+                            cmdCloseBill.Parameters.AddWithValue("@FinalAmount", total);
+                            cmdCloseBill.Parameters.AddWithValue("@Method", request.PaymentMethod);
+                            cmdCloseBill.Parameters.AddWithValue("@BillId", request.BillId);
+                            cmdCloseBill.Parameters.AddWithValue("@TableId", request.TableId);
+                            if (cmdCloseBill.ExecuteNonQuery() != 1) return false;
                         }
 
                         // Giải phóng bàn về trạng thái 'Trống' sau khi khách thanh toán rời đi
                         using (SqlCommand cmdFreeTable = new SqlCommand("UPDATE Tables SET Status = N'Trống' WHERE TableId = @TableId", conn, trans))
                         {
-                            cmdFreeTable.Parameters.AddWithValue("@TableId", tableId);
-                            cmdFreeTable.ExecuteNonQuery();
+                            cmdFreeTable.Parameters.AddWithValue("@TableId", request.TableId);
+                            if (cmdFreeTable.ExecuteNonQuery() != 1) return false;
                         }
 
                         trans.Commit();
+                        finalAmount = total;
                         return true;
                     }
                     catch
@@ -796,7 +821,7 @@ namespace CafeServer.DAL
                                 validatedItems.Add((item.ProductId, item.Quantity, unitPrice, item.Note ?? ""));
                             }
 
-                            decimal finalAmount = rawTotal - (rawTotal * tx.DiscountPercent / 100m);
+                            decimal finalAmount = BillTotals.AfterDiscount(rawTotal, tx.DiscountPercent);
 
                             // 5. Chèn hóa đơn đã thanh toán (Status = 1) kèm ClientTxId
                             int newBillId;
@@ -873,16 +898,12 @@ namespace CafeServer.DAL
             catch (SqlException ex) when (ex.Number == 2601 || ex.Number == 2627)
             {
                 // Bắt race-condition ở tầng chỉ mục duy nhất UQ_Bills_ClientTxId
-                int existingBillId = 0;
-                try
-                {
-                    object obj = DatabaseHelper.ExecuteScalar(
-                        "SELECT TOP 1 BillId FROM Bills WHERE ClientTxId = @ClientTxId",
-                        new SqlParameter[] { new SqlParameter("@ClientTxId", tx.ClientTxId) });
-                    if (obj != null && obj != DBNull.Value)
-                        existingBillId = Convert.ToInt32(obj);
-                }
-                catch { }
+                object obj = DatabaseHelper.ExecuteScalar(
+                    "SELECT TOP 1 BillId FROM Bills WHERE ClientTxId = @ClientTxId",
+                    new SqlParameter[] { new SqlParameter("@ClientTxId", tx.ClientTxId) });
+                // Không xác nhận thành công nếu không tìm được hóa đơn để client còn thử lại.
+                if (obj == null || obj == DBNull.Value || Convert.ToInt32(obj) <= 0) throw;
+                int existingBillId = Convert.ToInt32(obj);
 
                 return new OfflineSyncResponseDTO
                 {

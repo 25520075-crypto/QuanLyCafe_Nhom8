@@ -40,6 +40,7 @@ namespace Protocol
 
     public class OrderItemDTO
     {
+        public int BillId { get; set; }
         public int BillDetailId { get; set; }
         public int ProductId { get; set; }
         public string ProductName { get; set; }
@@ -86,6 +87,29 @@ namespace Protocol
     {
         public bool IsApproved { get; set; }
         public string ManagerFullName { get; set; }
+    }
+
+    public static class BillTotals
+    {
+        // Thống nhất số đồng trên POS, mã QR, phản hồi thanh toán và cột DECIMAL(18,0).
+        public static decimal AfterDiscount(decimal subtotal, int percent) =>
+            Math.Round(subtotal - subtotal * percent / 100m, 0, MidpointRounding.AwayFromZero);
+    }
+
+    public class CheckoutRequestDTO
+    {
+        public int TableId { get; set; }
+        public int BillId { get; set; }
+        public int DiscountPercent { get; set; }
+        public string PaymentMethod { get; set; } = "Tiền mặt";
+        public List<CheckoutItemDTO> ExpectedItems { get; set; }
+    }
+
+    public class CheckoutItemDTO
+    {
+        public int BillDetailId { get; set; }
+        public int Quantity { get; set; }
+        public decimal UnitPrice { get; set; }
     }
 
     public class CheckoutResponseDTO

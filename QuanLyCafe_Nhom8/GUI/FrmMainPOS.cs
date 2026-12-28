@@ -51,7 +51,7 @@ namespace QuanLyCafe_Nhom8.GUI
         private DateTime _lastNetErrorShownUtc = DateTime.MinValue;
         private bool _isShowingNetError = false;
 
-        private decimal FinalTotal => _currentRawTotal - (_currentRawTotal * _approvedDiscountPercent / 100m);
+        private decimal FinalTotal => BillTotals.AfterDiscount(_currentRawTotal, _approvedDiscountPercent);
 
         public FrmMainPOS(string staffUsername)
         {
@@ -687,6 +687,7 @@ namespace QuanLyCafe_Nhom8.GUI
             if (dgvBillDetails.Columns["BillDetailId"] != null)
             {
                 dgvBillDetails.Columns["BillDetailId"].Visible = false;
+                if (dgvBillDetails.Columns["BillId"] != null) dgvBillDetails.Columns["BillId"].Visible = false;
                 if (dgvBillDetails.Columns["Đơn giá"] != null)
                 {
                     dgvBillDetails.Columns["Đơn giá"].DefaultCellStyle.Format = "N0";
@@ -1120,7 +1121,17 @@ namespace QuanLyCafe_Nhom8.GUI
                 return;
             }
 
-            var res = await _netClient.CheckoutTableAsync(tableId, tableName, discount, method);
+            CheckoutResponseDTO res;
+            try
+            {
+                res = await _netClient.CheckoutTableAsync(tableId, tableName, discount, method, expected);
+            }
+            catch (ServerRequestException ex) when (ex.ErrorCode == "BILL_CHANGED" || ex.ErrorCode == "TABLE_BUSY")
+            {
+                await RefreshAllAsync();
+                if (!IsDisposed) Warn(ex.Message);
+                return;
+            }
             if (IsDisposed) return;
             if (!res.IsSuccess)
             {

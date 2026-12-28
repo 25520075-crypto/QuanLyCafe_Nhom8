@@ -4,6 +4,7 @@ using System.Configuration;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -35,7 +36,8 @@ namespace CafeServer
     {
         private static readonly ConcurrentDictionary<string, ClientSession> _sessions = new ConcurrentDictionary<string, ClientSession>();
         private static readonly ConcurrentDictionary<int, object> _tableLocks = new ConcurrentDictionary<int, object>();
-        private static readonly ConcurrentDictionary<Guid, object> _offlineTxLocks = new ConcurrentDictionary<Guid, object>();
+        // Các lần gửi lại cùng mã luôn chờ cùng khóa, không giữ lại GUID sau khi đồng bộ.
+        private static readonly object[] _offlineTxLocks = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
         private static readonly ConcurrentDictionary<string, (string Otp, DateTime Expiry)> _otpStore = new ConcurrentDictionary<string, (string, DateTime)>();
 
         private static bool _tlsEnabled = false;
@@ -84,7 +86,7 @@ namespace CafeServer
                 _adapter = new ServerDataAdapter(_userDal, _menuDal, _posDal);
             }
 
-            // Khởi tạo cấu hình TLS/SSL cho kênh TCP 9000 từ biến môi trường (xem DOCS_ENV_SETUP.md)
+            // Ưu tiên chứng chỉ triển khai, mặc định dùng chứng chỉ riêng của máy chủ.
             if (!InitializeTlsFromEnvironment())
             {
                 Console.WriteLine("[TLS ERROR] Khởi động bị dừng để tránh hạ cấp xuống kết nối không mã hóa.");
@@ -180,14 +182,13 @@ namespace CafeServer
                 return true;
             }
 
-            if (!explicitlyEnabled && string.IsNullOrWhiteSpace(certPath))
+            if (!explicitlyEnabled && tlsFlag.Length != 0)
             {
-                _tlsEnabled = false;
-                Console.WriteLine("[TLS WARN] Chưa cấu hình CAFE_TLS_ENABLED=true và CAFE_TLS_CERT_PATH -> Tạm chạy TCP thuần (Plaintext). Xem DOCS_ENV_SETUP.md.");
-                return true;
+                Console.WriteLine("[TLS ERROR] CAFE_TLS_ENABLED phải là true/false hoặc 1/0.");
+                return false;
             }
 
-            if (string.IsNullOrWhiteSpace(certPath) || !File.Exists(certPath))
+            if ((explicitlyEnabled || certPath.Length != 0) && !File.Exists(certPath))
             {
                 Console.WriteLine($"[TLS ERROR] Không tìm thấy file chứng chỉ .pfx tại CAFE_TLS_CERT_PATH='{certPath}'.");
                 return false;
@@ -195,12 +196,17 @@ namespace CafeServer
 
             try
             {
-                _serverCertificate = new X509Certificate2(certPath, certPassword);
-                if (!_serverCertificate.HasPrivateKey)
+                string pinFile = LocalServerCertificate.ThumbprintPath;
+                _serverCertificate = certPath.Length == 0
+                    ? LocalCertificateStore.LoadOrCreate(Path.GetDirectoryName(pinFile))
+                    : new X509Certificate2(certPath, certPassword);
+                if (!_serverCertificate.HasPrivateKey || DateTime.Now < _serverCertificate.NotBefore ||
+                    DateTime.Now > _serverCertificate.NotAfter)
                 {
-                    Console.WriteLine("[TLS ERROR] Chứng chỉ .pfx không chứa private key.");
+                    Console.WriteLine("[TLS ERROR] Chứng chỉ không chứa khóa riêng hoặc nằm ngoài thời hạn sử dụng.");
                     return false;
                 }
+                if (certPath.Length == 0) File.WriteAllText(pinFile, _serverCertificate.Thumbprint);
                 _tlsEnabled = true;
                 Console.WriteLine($"[TLS] Nạp chứng chỉ thành công: {_serverCertificate.Subject} (Thumbprint: {_serverCertificate.Thumbprint})");
                 return true;
@@ -579,25 +585,27 @@ namespace CafeServer
 
                     case MsgType.CHECKOUT_REQ:
                         {
-                            int tableId = data["TableId"].Value<int>();
-                            int discount = data["DiscountPercent"].Value<int>();
-                            string method = data["PaymentMethod"]?.ToString() ?? "Tiền mặt";
+                            var checkout = data.ToObject<CheckoutRequestDTO>();
+                            if (checkout.TableId <= 0 || checkout.BillId <= 0 ||
+                                checkout.ExpectedItems == null || checkout.ExpectedItems.Count == 0)
+                                return Fail(req.Type, "INVALID_CHECKOUT", "Thiếu thông tin hóa đơn. Vui lòng cập nhật POS và tải lại bàn.");
 
+                            int tableId = checkout.TableId;
                             bool success = false;
                             decimal finalAmt = 0;
                             if (!ExecuteWithTableLock(tableId, () =>
                             {
-                                success = _posDal.CheckoutTable(tableId, discount, method, out finalAmt);
+                                success = _posDal.CheckoutTable(checkout, out finalAmt);
                             }))
                             {
                                 return Fail(MsgType.TABLE_BUSY, "TABLE_BUSY", "Bàn đang được máy khác thanh toán!");
                             }
 
-                            if (success)
-                            {
-                                await BroadcastAsync(new PacketMessage { Type = MsgType.TABLE_STATUS_CHANGED, PayloadJson = JsonConvert.SerializeObject(new { TableId = tableId }) });
-                            }
-                            return Ok(req.Type, new CheckoutResponseDTO { IsSuccess = success, TableId = tableId, FinalAmount = finalAmt });
+                            if (!success)
+                                return Fail(req.Type, "BILL_CHANGED", "Hóa đơn đã thay đổi, đã đóng hoặc còn món chưa gửi pha chế. Hãy kiểm tra lại trước khi thu tiền.");
+
+                            await BroadcastAsync(new PacketMessage { Type = MsgType.TABLE_STATUS_CHANGED, PayloadJson = JsonConvert.SerializeObject(new { TableId = tableId }) });
+                            return Ok(req.Type, new CheckoutResponseDTO { IsSuccess = true, TableId = tableId, FinalAmount = finalAmt });
                         }
 
                     case MsgType.SYNC_OFFLINE_TX_REQ:
@@ -607,7 +615,7 @@ namespace CafeServer
                             var tx = data.ToObject<OfflineBillSyncDTO>();
 
                             OfflineSyncResponseDTO syncRes = null;
-                            object txLock = _offlineTxLocks.GetOrAdd(tx.ClientTxId, _ => new object());
+                            object txLock = _offlineTxLocks[(uint)txId.GetHashCode() % _offlineTxLocks.Length];
                             lock (txLock)
                             {
                                 if (tx.TableId > 0)

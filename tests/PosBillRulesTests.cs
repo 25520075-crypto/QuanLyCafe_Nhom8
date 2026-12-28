@@ -18,8 +18,9 @@ public static class PosBillRulesTests
         table.Columns.Add("Đơn giá", typeof(decimal));
         table.Columns.Add("Trạng thái", typeof(string));
         table.Columns.Add("Ghi chú", typeof(string));
-        table.Rows.Add(1, 1, 25000m, "Chờ pha chế", "Ít đá");
-        table.Rows.Add(2, 2, 20000m, "Đã phục vụ", "Chờ xác nhận");
+        table.Columns.Add("BillId", typeof(int));
+        table.Rows.Add(1, 1, 25000m, "Chờ pha chế", "Ít đá", 12);
+        table.Rows.Add(2, 2, 20000m, "Đã phục vụ", "Chờ xác nhận", 12);
         return table;
     }
 
@@ -41,6 +42,10 @@ public static class PosBillRulesTests
         reversed.ImportRow(bill.Rows[0]);
         Check(PosBillRules.SameBill(bill, reversed), "Sorting must not change the bill");
         Check(!PosBillRules.SameBill(bill, bill.Clone()), "Other cashier already collected payment");
+        var offline = bill.Copy();
+        offline.Columns.Remove("BillId");
+        Check(!PosBillRules.SameBill(bill, offline) && !PosBillRules.SameBill(offline, bill),
+            "Switching between local and online bills must invalidate confirmation");
         foreach (DataColumn col in bill.Columns)
         {
             var modified = Bill();

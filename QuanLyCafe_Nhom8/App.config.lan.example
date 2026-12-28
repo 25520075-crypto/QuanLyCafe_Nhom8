@@ -4,7 +4,7 @@
         <supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.8" />
     </startup>
     <appSettings>
-        <!-- Chế độ LAN: để trống ServerIp để Client tự dò CafeServer qua UDP Broadcast 9001 -->
+        <!-- Tự dò LAN qua UDP 9001. Khi dùng chứng chỉ tự ký, điền TlsCertThumbprint từ console CafeServer. -->
         <add key="ServerIp" value="" />
         <add key="ServerPort" value="9000" />
         <add key="UseTls" value="true" />

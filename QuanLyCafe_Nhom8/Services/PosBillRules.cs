@@ -23,6 +23,7 @@ namespace QuanLyCafe_Nhom8.Services
         public static bool SameBill(DataTable expected, DataTable actual, bool includeKitchenStatus = true)
         {
             if (expected == null || actual == null || expected.Rows.Count == 0 ||
+                expected.Columns.Count != actual.Columns.Count ||
                 expected.Rows.Count != actual.Rows.Count) return false;
 
             var before = expected.Rows.Cast<DataRow>().OrderBy(r => (int)r["BillDetailId"]);
@@ -33,7 +34,7 @@ namespace QuanLyCafe_Nhom8.Services
             return before.Zip(after, (a, b) => fields.All(name => Equals(a[name], b[name]))).All(equal => equal);
         }
 
-        // Giao thức hiện chỉ trả mã dòng món. Không mang giảm giá sang khách mới tại cùng bàn.
+        // Không mang giảm giá sang khách mới tại cùng bàn.
         public static bool HasApprovedItems(DataTable bill, int[] approvedIds)
         {
             return bill.Rows.Cast<DataRow>().Any(r => approvedIds.Contains((int)r["BillDetailId"]));
