@@ -410,8 +410,44 @@ namespace CafeServer.DAL
             }
         }
 
+        // Giữ khóa tới khi chuyển/gộp xong. Bàn trống phải không có hóa đơn mở,
+        // bàn có khách phải có đúng một hóa đơn mở, kể cả nếu sơ đồ trên POS đã cũ.
+        private static bool TryReadTransferBills(SqlTransaction trans, int sourceTableId, int targetTableId,
+            bool merge, out int sourceBillId, out int targetBillId)
+        {
+            sourceBillId = targetBillId = -1;
+            if (sourceTableId == targetTableId) return false;
+
+            const string sql = @"
+                SELECT t.TableId, t.Status, COUNT(b.BillId), MAX(b.BillId)
+                FROM Tables t WITH (UPDLOCK, HOLDLOCK)
+                LEFT JOIN Bills b WITH (UPDLOCK, HOLDLOCK) ON b.TableId = t.TableId AND b.Status = 0
+                WHERE t.TableId IN (@Source, @Target)
+                GROUP BY t.TableId, t.Status";
+            using (var cmd = new SqlCommand(sql, trans.Connection, trans))
+            {
+                cmd.Parameters.AddWithValue("@Source", sourceTableId);
+                cmd.Parameters.AddWithValue("@Target", targetTableId);
+                using (var reader = cmd.ExecuteReader())
+                {
+                    int tableCount = 0;
+                    while (reader.Read())
+                    {
+                        tableCount++;
+                        bool source = reader.GetInt32(0) == sourceTableId;
+                        bool occupied = source || merge;
+                        if (reader.GetString(1) != (occupied ? "Có khách" : "Trống") ||
+                            reader.GetInt32(2) != (occupied ? 1 : 0)) return false;
+                        if (source) sourceBillId = reader.GetInt32(3);
+                        else if (merge) targetBillId = reader.GetInt32(3);
+                    }
+                    return tableCount == 2;
+                }
+            }
+        }
+
         // Nghiệp vụ CHUYỂN BÀN: Đổi khách từ bàn hiện tại sang một bàn đang TRỐNG
-        public void MoveToEmptyTable(int sourceTableId, int targetTableId)
+        public bool MoveToEmptyTable(int sourceTableId, int targetTableId)
         {
             using (SqlConnection conn = DatabaseHelper.GetConnection())
             {
@@ -420,26 +456,31 @@ namespace CafeServer.DAL
                 {
                     try
                     {
-                        using (SqlCommand cmdMoveBill = new SqlCommand("UPDATE Bills SET TableId = @TargetTableId WHERE TableId = @SourceTableId AND Status = 0", conn, trans))
+                        if (!TryReadTransferBills(trans, sourceTableId, targetTableId, false, out int sourceBillId, out _))
+                            return false;
+
+                        using (SqlCommand cmdMoveBill = new SqlCommand("UPDATE Bills SET TableId = @TargetTableId WHERE BillId = @BillId AND TableId = @SourceTableId AND Status = 0", conn, trans))
                         {
+                            cmdMoveBill.Parameters.AddWithValue("@BillId", sourceBillId);
                             cmdMoveBill.Parameters.AddWithValue("@TargetTableId", targetTableId);
                             cmdMoveBill.Parameters.AddWithValue("@SourceTableId", sourceTableId);
-                            cmdMoveBill.ExecuteNonQuery();
+                            if (cmdMoveBill.ExecuteNonQuery() != 1) return false;
                         }
 
                         using (SqlCommand cmdFreeSource = new SqlCommand("UPDATE Tables SET Status = N'Trống' WHERE TableId = @SourceTableId", conn, trans))
                         {
                             cmdFreeSource.Parameters.AddWithValue("@SourceTableId", sourceTableId);
-                            cmdFreeSource.ExecuteNonQuery();
+                            if (cmdFreeSource.ExecuteNonQuery() != 1) return false;
                         }
 
                         using (SqlCommand cmdOccupyTarget = new SqlCommand("UPDATE Tables SET Status = N'Có khách' WHERE TableId = @TargetTableId", conn, trans))
                         {
                             cmdOccupyTarget.Parameters.AddWithValue("@TargetTableId", targetTableId);
-                            cmdOccupyTarget.ExecuteNonQuery();
+                            if (cmdOccupyTarget.ExecuteNonQuery() != 1) return false;
                         }
 
                         trans.Commit();
+                        return true;
                     }
                     catch
                     {
@@ -451,7 +492,7 @@ namespace CafeServer.DAL
         }
 
         // Nghiệp vụ GỘP BÀN: Dồn toàn bộ món của bàn nguồn vào bàn đích (cả 2 bàn đều đang CÓ KHÁCH)
-        public void MergeOccupiedTables(int sourceTableId, int targetTableId)
+        public bool MergeOccupiedTables(int sourceTableId, int targetTableId)
         {
             using (SqlConnection conn = DatabaseHelper.GetConnection())
             {
@@ -460,54 +501,39 @@ namespace CafeServer.DAL
                 {
                     try
                     {
-                        int sourceBillId = -1;
-                        int targetBillId = -1;
-
-                        using (SqlCommand cmdSource = new SqlCommand("SELECT TOP 1 BillId FROM Bills WHERE TableId = @TableId AND Status = 0", conn, trans))
-                        {
-                            cmdSource.Parameters.AddWithValue("@TableId", sourceTableId);
-                            object res = cmdSource.ExecuteScalar();
-                            if (res != null && res != DBNull.Value) sourceBillId = Convert.ToInt32(res);
-                        }
-
-                        using (SqlCommand cmdTarget = new SqlCommand("SELECT TOP 1 BillId FROM Bills WHERE TableId = @TableId AND Status = 0", conn, trans))
-                        {
-                            cmdTarget.Parameters.AddWithValue("@TableId", targetTableId);
-                            object res = cmdTarget.ExecuteScalar();
-                            if (res != null && res != DBNull.Value) targetBillId = Convert.ToInt32(res);
-                        }
-
-                        if (sourceBillId == -1 || targetBillId == -1) return;
+                        if (!TryReadTransferBills(trans, sourceTableId, targetTableId, true, out int sourceBillId, out int targetBillId))
+                            return false;
 
                         // Chuyển toàn bộ các dòng món sang hóa đơn của bàn đích
                         using (SqlCommand cmdMoveDetails = new SqlCommand("UPDATE BillDetails SET BillId = @TargetBillId WHERE BillId = @SourceBillId", conn, trans))
                         {
                             cmdMoveDetails.Parameters.AddWithValue("@TargetBillId", targetBillId);
                             cmdMoveDetails.Parameters.AddWithValue("@SourceBillId", sourceBillId);
-                            cmdMoveDetails.ExecuteNonQuery();
+                            if (cmdMoveDetails.ExecuteNonQuery() < 1) return false;
                         }
 
                         // Tính lại tổng tiền cho bàn đích
                         using (SqlCommand cmdUpdateTargetTotal = new SqlCommand("UPDATE Bills SET TotalAmount = (SELECT ISNULL(SUM(Quantity * UnitPrice), 0) FROM BillDetails WHERE BillId = @TargetBillId) WHERE BillId = @TargetBillId", conn, trans))
                         {
                             cmdUpdateTargetTotal.Parameters.AddWithValue("@TargetBillId", targetBillId);
-                            cmdUpdateTargetTotal.ExecuteNonQuery();
+                            if (cmdUpdateTargetTotal.ExecuteNonQuery() != 1) return false;
                         }
 
                         // Xóa hóa đơn cũ của bàn nguồn và giải phóng bàn nguồn về 'Trống'
                         using (SqlCommand cmdDeleteOldBill = new SqlCommand("DELETE FROM Bills WHERE BillId = @SourceBillId", conn, trans))
                         {
                             cmdDeleteOldBill.Parameters.AddWithValue("@SourceBillId", sourceBillId);
-                            cmdDeleteOldBill.ExecuteNonQuery();
+                            if (cmdDeleteOldBill.ExecuteNonQuery() != 1) return false;
                         }
 
                         using (SqlCommand cmdFreeSource = new SqlCommand("UPDATE Tables SET Status = N'Trống' WHERE TableId = @SourceTableId", conn, trans))
                         {
                             cmdFreeSource.Parameters.AddWithValue("@SourceTableId", sourceTableId);
-                            cmdFreeSource.ExecuteNonQuery();
+                            if (cmdFreeSource.ExecuteNonQuery() != 1) return false;
                         }
 
                         trans.Commit();
+                        return true;
                     }
                     catch
                     {
@@ -723,11 +749,11 @@ namespace CafeServer.DAL
 
                             bool hasConflict = openBillCount > 0 || !string.Equals(tableStatus, "Trống", StringComparison.OrdinalIgnoreCase);
 
-                            // 3. Xác định UserId từ phiên đăng nhập (ưu tiên sessionUsername, dự phòng tx.StaffUsername)
+                            // 3. Người thu tiền có thể khác người đang đồng bộ sau khi đổi ca.
+                            // Chỉ dùng phiên hiện tại cho bản ghi cũ không lưu tên thu ngân.
                             object userIdParam = DBNull.Value;
-                            string lookupUser = !string.IsNullOrWhiteSpace(sessionUsername)
-                                ? sessionUsername.Trim()
-                                : (tx.StaffUsername ?? "").Trim();
+                            string lookupUser = string.IsNullOrWhiteSpace(tx.StaffUsername)
+                                ? sessionUsername?.Trim() : tx.StaffUsername.Trim();
 
                             if (!string.IsNullOrEmpty(lookupUser))
                             {
@@ -742,25 +768,10 @@ namespace CafeServer.DAL
                                 }
                             }
 
-                            if (userIdParam == DBNull.Value && !string.IsNullOrWhiteSpace(tx.StaffUsername) &&
-                                !string.Equals(tx.StaffUsername.Trim(), lookupUser, StringComparison.OrdinalIgnoreCase))
-                            {
-                                using (SqlCommand cmdFallbackUser = new SqlCommand(
-                                    "SELECT TOP 1 UserId FROM Users WHERE Username = @Username",
-                                    conn, trans))
-                                {
-                                    cmdFallbackUser.Parameters.AddWithValue("@Username", tx.StaffUsername.Trim());
-                                    object uObj = cmdFallbackUser.ExecuteScalar();
-                                    if (uObj != null && uObj != DBNull.Value)
-                                        userIdParam = Convert.ToInt32(uObj);
-                                }
-                            }
-
                             // 4. Xác thực từng ProductId & tính lại TotalAmount phía Server
                             decimal rawTotal = 0m;
                             int totalQty = 0;
-                            List<(int ProductId, int Quantity, decimal UnitPrice)> validatedItems =
-                                new List<(int, int, decimal)>(tx.Items.Count);
+                            var validatedItems = new List<(int ProductId, int Quantity, decimal UnitPrice, string Note)>(tx.Items.Count);
 
                             foreach (OfflineBillItemDTO item in tx.Items)
                             {
@@ -780,7 +791,9 @@ namespace CafeServer.DAL
                                 decimal unitPrice = item.UnitPrice >= 0 ? item.UnitPrice : dbPrice;
                                 rawTotal += unitPrice * item.Quantity;
                                 totalQty += item.Quantity;
-                                validatedItems.Add((item.ProductId, item.Quantity, unitPrice));
+                                if (item.Note?.Length > 255)
+                                    throw new ArgumentException("Ghi chú món tối đa 255 ký tự.");
+                                validatedItems.Add((item.ProductId, item.Quantity, unitPrice, item.Note ?? ""));
                             }
 
                             decimal finalAmount = rawTotal - (rawTotal * tx.DiscountPercent / 100m);
@@ -808,14 +821,15 @@ namespace CafeServer.DAL
                             foreach (var vItem in validatedItems)
                             {
                                 using (SqlCommand cmdInsertDetail = new SqlCommand(@"
-                                    INSERT INTO BillDetails (BillId, ProductId, Quantity, UnitPrice, KitchenStatus)
-                                    VALUES (@BillId, @ProductId, @Quantity, @UnitPrice, N'Đã phục vụ')",
+                                    INSERT INTO BillDetails (BillId, ProductId, Quantity, UnitPrice, Note, KitchenStatus)
+                                    VALUES (@BillId, @ProductId, @Quantity, @UnitPrice, @Note, N'Đã phục vụ')",
                                     conn, trans))
                                 {
                                     cmdInsertDetail.Parameters.AddWithValue("@BillId", newBillId);
                                     cmdInsertDetail.Parameters.AddWithValue("@ProductId", vItem.ProductId);
                                     cmdInsertDetail.Parameters.AddWithValue("@Quantity", vItem.Quantity);
                                     cmdInsertDetail.Parameters.AddWithValue("@UnitPrice", vItem.UnitPrice);
+                                    cmdInsertDetail.Parameters.Add("@Note", SqlDbType.NVarChar, 255).Value = vItem.Note;
                                     cmdInsertDetail.ExecuteNonQuery();
                                 }
                             }

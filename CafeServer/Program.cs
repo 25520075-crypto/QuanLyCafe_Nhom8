@@ -538,8 +538,11 @@ namespace CafeServer
                             int dstId = data["TargetTableId"].Value<int>();
                             if (srcId == dstId)
                                 return Fail(req.Type, "INVALID_TABLE", "Bàn nguồn và bàn đích không được trùng nhau!");
-                            if (!ExecuteWithDualTableLock(srcId, dstId, () => _posDal.MoveToEmptyTable(srcId, dstId)))
+                            bool moved = false;
+                            if (!ExecuteWithDualTableLock(srcId, dstId, () => moved = _posDal.MoveToEmptyTable(srcId, dstId)))
                                 return Fail(MsgType.TABLE_BUSY, "TABLE_BUSY", "Một trong hai bàn đang được máy khác thao tác!");
+                            if (!moved)
+                                return Fail(req.Type, "TABLE_CHANGED", "Không thể chuyển bàn. Bàn nguồn phải có một hóa đơn mở và bàn đích phải trống. Hãy tải lại sơ đồ bàn.");
 
                             await BroadcastAsync(new PacketMessage { Type = MsgType.TABLE_STATUS_CHANGED, PayloadJson = JsonConvert.SerializeObject(new { TableId = dstId }) });
                             return Ok(req.Type, new { Moved = true });
@@ -551,8 +554,11 @@ namespace CafeServer
                             int dstId = data["TargetTableId"].Value<int>();
                             if (srcId == dstId)
                                 return Fail(req.Type, "INVALID_TABLE", "Bàn nguồn và bàn đích không được trùng nhau!");
-                            if (!ExecuteWithDualTableLock(srcId, dstId, () => _posDal.MergeOccupiedTables(srcId, dstId)))
+                            bool merged = false;
+                            if (!ExecuteWithDualTableLock(srcId, dstId, () => merged = _posDal.MergeOccupiedTables(srcId, dstId)))
                                 return Fail(MsgType.TABLE_BUSY, "TABLE_BUSY", "Một trong hai bàn đang được máy khác thao tác!");
+                            if (!merged)
+                                return Fail(req.Type, "TABLE_CHANGED", "Không thể gộp bàn. Mỗi bàn phải có đúng một hóa đơn mở. Hãy tải lại sơ đồ bàn.");
 
                             await BroadcastAsync(new PacketMessage { Type = MsgType.TABLE_STATUS_CHANGED, PayloadJson = JsonConvert.SerializeObject(new { TableId = dstId }) });
                             return Ok(req.Type, new { Merged = true });
@@ -596,12 +602,9 @@ namespace CafeServer
 
                     case MsgType.SYNC_OFFLINE_TX_REQ:
                         {
-                            OfflineBillSyncDTO tx = string.IsNullOrWhiteSpace(req.PayloadJson)
-                                ? null
-                                : JsonConvert.DeserializeObject<OfflineBillSyncDTO>(req.PayloadJson);
-
-                            if (tx == null || tx.ClientTxId == Guid.Empty)
+                            if (!Guid.TryParse(data["ClientTxId"]?.ToString(), out var txId) || txId == Guid.Empty)
                                 return Fail(req.Type, "INVALID_OFFLINE_TX", "Dữ liệu hóa đơn ngoại tuyến hoặc ClientTxId không hợp lệ!");
+                            var tx = data.ToObject<OfflineBillSyncDTO>();
 
                             OfflineSyncResponseDTO syncRes = null;
                             object txLock = _offlineTxLocks.GetOrAdd(tx.ClientTxId, _ => new object());
@@ -689,18 +692,28 @@ namespace CafeServer
                             return Ok(req.Type, DatabaseHelper.ExecuteQuery(sql, null));
                         }
 
+                    case MsgType.SHIFT_CLOCK_REQ:
+                        if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ quản lý được chốt ca.");
+                        return Ok(req.Type, _adapter.GetDatabaseTime());
+
                     case MsgType.SHIFT_CLOSE_REQ:
                         {
-                            int orderCount = data["OrderCount"]?.Value<int>() ?? 0;
-                            decimal totalRevenue = data["TotalRevenue"]?.Value<decimal>() ?? 0m;
-                            string who = string.IsNullOrWhiteSpace(session.Username) ? "Chưa đăng nhập" : session.Username;
-                            string msg = $"[CHỐT CA - {who}] {orderCount} đơn | Thu: {totalRevenue:N0} VNĐ";
+                            if (!session.IsAdmin) return Fail(MsgType.PERMISSION_DENIED, "PERMISSION_DENIED", "Chỉ quản lý được chốt ca.");
+                            if (data["ShiftStart"]?.Type != JTokenType.Date || data["ShiftEnd"]?.Type != JTokenType.Date)
+                                return Fail(req.Type, "INVALID_SHIFT", "Hãy chọn giờ bắt đầu và kết thúc ca trên bản POS mới.");
+                            DateTime start = data["ShiftStart"].Value<DateTime>();
+                            DateTime end = data["ShiftEnd"].Value<DateTime>();
+                            if (start.Year < 1753 || start >= end || end > _adapter.GetDatabaseTime())
+                                return Fail(req.Type, "INVALID_SHIFT", "Khoảng giờ chốt ca không hợp lệ.");
+                            var totals = _adapter.GetShiftTotals(start, end);
+                            string msg = $"[CHỐT CA - {session.Username}] {start:dd/MM/yyyy HH:mm:ss} – {end:dd/MM/yyyy HH:mm:ss} | " +
+                                         $"{totals.OrderCount} đơn | Thu: {totals.TotalRevenue:N0} VNĐ";
                             await BroadcastAsync(new PacketMessage
                             {
                                 Type = MsgType.CHAT_MESSAGE,
                                 PayloadJson = JsonConvert.SerializeObject(new { Text = msg })
                             });
-                            return Ok(req.Type, new { Sent = true });
+                            return Ok(req.Type, new { Sent = true, totals.OrderCount, totals.TotalRevenue }, msg);
                         }
 
                     default:

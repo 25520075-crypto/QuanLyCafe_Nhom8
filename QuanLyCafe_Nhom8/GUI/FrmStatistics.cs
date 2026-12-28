@@ -334,21 +334,73 @@ namespace QuanLyCafe_Nhom8.GUI
             }
         }
 
+        private bool ChooseShift(DateTime serverTime, out DateTime start, out DateTime end)
+        {
+            // Hiển thị và gửi cùng độ chính xác tới giây theo đồng hồ của SQL Server.
+            end = new DateTime(serverTime.Ticks - serverTime.Ticks % TimeSpan.TicksPerSecond);
+            start = end.Date;
+            using (var dialog = new Form
+            {
+                Text = "Chốt ca toàn quán", StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(455, 224), FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, BackColor = Color.White, Font = this.Font
+            })
+            {
+                var hint = new Label
+                {
+                    Text = "Chọn giờ ca theo máy chủ. Chỉ tính hóa đơn đã thanh toán và đã đồng bộ trong khoảng này.",
+                    Location = new Point(18, 16), Size = new Size(418, 46)
+                };
+                DateTimePicker AddTime(string label, DateTime value, int top)
+                {
+                    dialog.Controls.Add(new Label { Text = label, AutoSize = true, Location = new Point(18, top + 4) });
+                    var picker = new DateTimePicker
+                    {
+                        Format = DateTimePickerFormat.Custom, CustomFormat = "dd/MM/yyyy  HH:mm:ss",
+                        Value = value, MaxDate = serverTime, Location = new Point(152, top), Width = 282
+                    };
+                    dialog.Controls.Add(picker);
+                    return picker;
+                }
+                var from = AddTime("Bắt đầu", start, 68);
+                var until = AddTime("Đến trước", end, 110);
+                var cancel = new Button
+                {
+                    Text = "Quay lại", Location = new Point(110, 164), Size = new Size(106, 38),
+                    DialogResult = DialogResult.Cancel
+                };
+                var send = new Button
+                {
+                    Text = "Gửi tổng kết vào chat", Location = new Point(226, 164), Size = new Size(208, 38),
+                    BackColor = btnChotCa.BackColor, ForeColor = Color.White, FlatStyle = FlatStyle.Flat,
+                    DialogResult = DialogResult.OK, Enabled = from.Value < until.Value
+                };
+                from.ValueChanged += (s, e) => send.Enabled = from.Value < until.Value;
+                until.ValueChanged += (s, e) => send.Enabled = from.Value < until.Value;
+                dialog.Controls.AddRange(new Control[] { hint, cancel, send });
+                dialog.CancelButton = cancel;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return false;
+                start = from.Value;
+                end = until.Value;
+                return true;
+            }
+        }
+
         private async void BtnChotCa_Click(object sender, EventArgs e)
         {
             if (this.IsDisposed) return;
             btnChotCa.Enabled = false;
             try
             {
-                string summary = $"[CHỐT CA] Số đơn: {soDon} | Doanh thu: {tongTien:N0} VNĐ | Giảm giá: {tongGiamGia:N0} VNĐ ({DateTime.Now:HH:mm dd/MM/yyyy})";
-
+                var clock = await NetworkClient.Instance.SendRequestAsync(MsgType.SHIFT_CLOCK_REQ);
+                if (IsDisposed) return;
+                if (!clock.Success) throw new ServerRequestException(clock);
+                var serverTime = JsonConvert.DeserializeObject<DateTime>(clock.PayloadJson);
+                if (!ChooseShift(serverTime, out DateTime start, out DateTime end)) return;
                 var res = await NetworkClient.Instance.SendRequestAsync(MsgType.SHIFT_CLOSE_REQ, new
                 {
-                    FromDate = dtpTu.Value.Date.ToString("yyyy-MM-dd"),
-                    ToDate = dtpDen.Value.Date.ToString("yyyy-MM-dd"),
-                    OrderCount = soDon,
-                    TotalRevenue = tongTien,
-                    Summary = summary
+                    ShiftStart = start,
+                    ShiftEnd = end
                 });
 
                 if (this.IsDisposed) return;
@@ -359,7 +411,7 @@ namespace QuanLyCafe_Nhom8.GUI
                     return;
                 }
 
-                MessageBox.Show("Đã chốt ca và gửi tổng kết doanh thu vào khung Chat nội bộ!", "Chốt ca", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(res.Message, "Đã gửi tổng kết ca vào chat", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {

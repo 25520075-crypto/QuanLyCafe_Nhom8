@@ -1000,10 +1000,19 @@ namespace QuanLyCafe_Nhom8.GUI
             }
 
             bool hadDiscount = _tableDiscounts.TryGetValue(sourceId, out var discount);
-            if (move)
-                await _netClient.MoveToEmptyTableAsync(sourceId, target.TableId);
-            else
-                await _netClient.MergeOccupiedTablesAsync(sourceId, target.TableId);
+            try
+            {
+                if (move)
+                    await _netClient.MoveToEmptyTableAsync(sourceId, target.TableId);
+                else
+                    await _netClient.MergeOccupiedTablesAsync(sourceId, target.TableId);
+            }
+            catch (ServerRequestException ex) when (ex.ErrorCode == "TABLE_CHANGED")
+            {
+                await RefreshAllAsync();
+                if (!IsDisposed) Warn(ex.Message);
+                return;
+            }
 
             if (IsDisposed) return;
             _tableDiscounts.Remove(target.TableId);

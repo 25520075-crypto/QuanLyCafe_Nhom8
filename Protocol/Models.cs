@@ -121,7 +121,8 @@ namespace Protocol
 
     public class OfflineBillSyncDTO
     {
-        public Guid ClientTxId { get; set; } = Guid.NewGuid();
+        // Chỉ cấp mã lúc mở giỏ, không tự sinh mã khi đọc gói tin thiếu dữ liệu.
+        public Guid ClientTxId { get; set; }
         public int TableId { get; set; }
         public string TableName { get; set; }
         public DateTime CheckInTimeUtc { get; set; }

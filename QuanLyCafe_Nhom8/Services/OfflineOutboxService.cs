@@ -54,6 +54,7 @@ namespace QuanLyCafe_Nhom8.Services
                         throw new InvalidOperationException("Bàn đã có khách hoặc chưa rõ trạng thái. Hãy chọn bàn trống.");
                     draft = new OfflineBillSyncDTO
                     {
+                        ClientTxId = Guid.NewGuid(),
                         TableId = table.TableId,
                         TableName = table.TableName,
                         CheckInTimeUtc = DateTime.UtcNow,

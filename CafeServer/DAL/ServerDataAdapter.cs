@@ -115,6 +115,23 @@ namespace CafeServer.DAL
         }
 
         // Chuyển câu SQL từ FrmStatistics.cs về Server
+        public DateTime GetDatabaseTime() =>
+            (DateTime)DatabaseHelper.ExecuteScalar("SELECT GETDATE()");
+
+        // Ca liền kề dùng chung một mốc, không đếm hai lần hóa đơn ở ranh giới.
+        public (int OrderCount, decimal TotalRevenue) GetShiftTotals(DateTime start, DateTime end)
+        {
+            const string sql = @"SELECT COUNT(*), COALESCE(SUM(TotalAmount), 0)
+                                 FROM Bills
+                                 WHERE Status = 1 AND CheckOutTime >= @Start AND CheckOutTime < @End";
+            DataRow row = DatabaseHelper.ExecuteQuery(sql, new[]
+            {
+                new SqlParameter("@Start", start),
+                new SqlParameter("@End", end)
+            }).Rows[0];
+            return (Convert.ToInt32(row[0]), Convert.ToDecimal(row[1]));
+        }
+
         public List<BillStatDTO> GetRevenueStats(DateTime fromDate, DateTime toDate)
         {
             string sql = @"SELECT BillId, TableId, CheckInTime, CheckOutTime, PaymentMethod, DiscountPercent, TotalAmount 
